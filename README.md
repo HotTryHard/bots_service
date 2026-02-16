@@ -1,6 +1,6 @@
 # BotService
 
-Центральный сервис управления ботами. Принимает все пользовательские запросы связанные с ботами: создание, редактирование, запуск обучения, инференс через API и playground.
+Центральный сервис управления ботами. Принимает все пользовательские запросы связанные с ботами: создание, редактирование, инференс через API и playground.
 
 ## Технологии
 
@@ -8,7 +8,7 @@
 - **PostgreSQL 16** (схема `bots`) — asyncpg без ORM
 - **RabbitMQ** — aio-pika (слушает `queue.jobComplete`, публикует `queue.deployModel`)
 - **Yandex Cloud Storage** — хранение датасетов (boto3)
-- **JobService** — HTTP-клиент для создания задач обучения
+- **JobService** — HTTP-клиент для создания и опроса задач обучения
 
 ## Запуск
 
@@ -37,48 +37,47 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 
 | Метод | Путь | Описание |
 |---|---|---|
-| `POST` | `/bots` | Создать бота (multipart/form-data) |
+| `POST` | `/bots` | Создать бота и запустить обучение (multipart/form-data) |
 | `GET` | `/bots` | Список ботов текущего пользователя |
 | `GET` | `/bots/{bot_id}` | Получить бота с билдами |
-| `PUT` | `/bots/{bot_id}` | Обновить бота, датасет и/или настройки обучения |
+| `PUT` | `/bots/{bot_id}` | Обновить имя бота и запустить обучение с новым датасетом |
 | `DELETE` | `/bots/{bot_id}` | Удалить бота |
 
 **`POST /bots` — поля формы:**
 
-| Поле | Тип | Описание |
-|---|---|---|
-| `name` | string | Название бота |
-| `model_type` | string | `fasttext` или `bert` |
-| `test_dataset` | file | Датасет для тест-билда (опционально) |
+| Поле | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `name` | string | да | Название бота |
+| `model_type` | string | да | `fasttext` или `bert` |
+| `test_dataset` | file | **да** | Датасет для обучения |
+
+Ответ `202`:
+```json
+{"job_id": "<uuid>", "bot_id": "<uuid>"}
+```
+
+> Бот **не создаётся в БД сразу** — он появляется только после успешного завершения обучения (`queue.jobComplete` с `reason="success"`). Пока идёт обучение, `GET /bots/{bot_id}` возвращает `404`.
 
 **`PUT /bots/{bot_id}` — поля формы:**
 
-| Поле | Тип | Описание |
-|---|---|---|
-| `name` | string | Название бота |
-| `model_type` | string | Тип модели |
-| `test_dataset` | file | Новый датасет для тест-билда (опционально) |
-| `test_settings` | string | JSON-строка с параметрами обучения (опционально) |
+| Поле | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `name` | string | да | Название бота |
+| `test_dataset` | file | **да** | Новый датасет для обучения |
+| `test_settings` | string | нет | JSON-строка с параметрами обучения |
+
+Ответ `202`:
+```json
+{"job_id": "<uuid>"}
+```
+
+> `model_type` не принимается — тип модели иммутабелен после создания.
+> Имя бота обновляется в БД немедленно. Данные билда обновляются только при успешном завершении обучения.
 
 Пример `test_settings`:
 ```json
 {"wordNGrams": 3}
 ```
-
-### Обучение
-
-| Метод | Путь | Описание |
-|---|---|---|
-| `POST` | `/bots/{bot_id}/train` | Запустить обучение тест-билда |
-
-```http
-POST /bots/{bot_id}/train
-Content-Type: application/json
-
-{"target": "test"}
-```
-
-> **Production-билд иммутабелен**: запрос с `target: "production"` вернёт `403 production_build_is_immutable`.
 
 ### Инференс (production)
 
@@ -102,6 +101,8 @@ Content-Type: application/json
 | `POST` | `/bots/{bot_id}/playground/stop` | Остановить тестовый инстанс |
 | `POST` | `/bots/{bot_id}/playground/infer` | Инференс на тестовой модели |
 
+> Если билд ещё не обучен (`version_id` не задан), возвращает `400 test_model_not_ready`.
+
 | `GET` | `/health` | Health check |
 
 ## RabbitMQ
@@ -113,10 +114,11 @@ Content-Type: application/json
 | `queue.jobComplete` | Результат завершённого обучения |
 
 При получении `jobComplete`:
-- Находит билд по `version_id = job_id` из сообщения
-- Если `reason == "success"` — обновляет `bot_builds.status = 'ready'`
-- Если `reason != "success"` — обновляет `bot_builds.status = 'failed'`
-- Если `target == "test"` и успех — публикует `queue.deployModel`
+- Запрашивает данные джобы из JobService (`GET /jobs/{job_id}`)
+- Если `reason == "success"` и `flow == "create"` — создаёт бота с обоими билдами в одной транзакции
+- Если `reason == "success"` и `flow == "update"` — обновляет тест-билд, удаляет старый датасет из YCS
+- При успехе публикует `queue.deployModel`
+- Если `reason != "success"` — удаляет новый датасет из YCS (билд не изменился)
 
 ### Публикует
 
@@ -152,24 +154,66 @@ bot_builds
   bot_id       UUID REFERENCES bots(id) ON DELETE CASCADE
   target       VARCHAR   -- production | test
   dataset_path VARCHAR   -- путь к датасету в YCS
-  version_id   UUID      -- = job_id последнего обучения; по нему находим model_{version_id}.bin в YCS
+  version_id   UUID      -- = job_id успешного обучения; по нему находим model_{version_id}.bin
   settings     JSONB     -- параметры обучения: {"wordNGrams": 3}
-  status       VARCHAR   -- untrained | training | ready | failed
   UNIQUE (bot_id, target)
 ```
+
+> Билд существует = он успешно обучен. Нет поля `status` — для проверки готовности смотреть на `version_id IS NOT NULL`. Идёт ли обучение — смотреть в JobService.
 
 Миграции применяются автоматически при старте (файлы в `migrations/` в алфавитном порядке).
 
 ## Концепция билдов
 
-Каждый бот имеет ровно **два** билда, создаваемых при создании бота:
+Каждый бот имеет ровно **два** билда, создаваемых при **первом успешном обучении**:
 
-- **production** — доступен для инференса через `api_key` из внешних систем. **Иммутабелен**: нельзя менять датасет, настройки, нельзя запускать обучение.
-- **test** — используется в playground, может выгружаться из памяти при простое. Обновляется через `PUT /bots/{id}`, обучается через `POST /bots/{id}/train`.
+- **production** — доступен для инференса через `api_key` из внешних систем. Обновляется отдельным флоу (в будущем).
+- **test** — используется в playground. Обновляется через `PUT /bots/{id}`.
 
-Статусы билда: `untrained → training → ready | failed`
+Поле `version_id` в `bot_builds` хранит `job_id` последнего успешного обучения. Файл модели в YCS: `model_{version_id}.bin`.
 
-Поле `version_id` в `bot_builds` хранит `job_id` последнего запуска обучения. Файл модели в YCS: `model_{version_id}.bin`.
+## Флоу создания бота
+
+```
+POST /bots (name, model_type, test_dataset REQUIRED)
+    ├── generate bot_id, upload_id
+    ├── upload → datasets/{bot_id}/{upload_id}
+    ├── create_job(data={flow:"create", bot_id, owner_id, name, model_type,
+    │                    dataset_path, settings:{}, target:"test"})
+    └── return 202 {job_id, bot_id}   ← бот ещё НЕ в БД
+
+queue.jobComplete (reason=success, flow=create)
+    ├── insert bots + insert bot_builds(production) + insert bot_builds(test) — одна транзакция
+    └── publish queue.deployModel
+
+queue.jobComplete (reason=failed/cancel)
+    └── delete dataset_path from YCS   ← бот так и не появится в БД
+```
+
+## Флоу обновления бота
+
+```
+PUT /bots/{id} (name, test_dataset REQUIRED, test_settings?)
+    ├── update bots.name immediately
+    ├── upload → datasets/{bot_id}/{upload_id}
+    ├── create_job(data={flow:"update", bot_id, model_type,
+    │                    dataset_path, settings, old_dataset_path, target:"test"})
+    └── return 202 {job_id}
+
+queue.jobComplete (reason=success, flow=update)
+    ├── delete old_dataset_path from YCS
+    ├── update bot_builds(test): dataset_path, version_id, settings
+    └── publish queue.deployModel
+
+queue.jobComplete (reason=failed/cancel)
+    └── delete new dataset_path from YCS   ← билд не изменился
+```
+
+## Флоу инференса
+
+**Production:** `POST /bots/{id}/inference` → проверяет `api_key` → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer {version_id}` → возвращает результат.
+
+**Test (playground):** `POST /bots/{id}/playground/infer` → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer-test {is_test: true, version_id}`.
 
 ## Структура файлов
 
@@ -179,12 +223,13 @@ bots_service/
 ├── migrations/
 │   ├── 0001_initial.sql          # DDL схемы bots
 │   ├── 0002_rename_user_id_to_owner_id.sql
-│   └── 0003_rename_job_id_settings.sql  # job_id→version_id, добавить settings JSONB
+│   ├── 0003_rename_job_id_settings.sql  # job_id→version_id, добавить settings JSONB
+│   └── 0004_drop_build_status.sql       # DROP COLUMN status
 └── src/
     ├── config.py                 # Settings
     ├── database.py               # asyncpg pool (с JSONB-кодеком)
     ├── migrate.py                # run_migrations()
-    ├── storage.py                # YCS: upload/download датасетов
+    ├── storage.py                # YCS: upload/delete датасетов
     ├── job_client.py             # HTTP-клиент к JobService
     ├── rabbitmq.py               # RabbitMQ: publish_deploy_model()
     ├── controllers/bots.py       # APIRouter /bots/*
@@ -194,16 +239,3 @@ bots_service/
     └── workers/
         └── consumer.py           # Consumer queue.jobComplete
 ```
-
-## Флоу обучения
-
-1. `POST /bots/{id}/train` — BotService читает `settings` из тест-билда, создаёт джобу в JobService с полем `settings` в `data`.
-2. JobService возвращает `job_id`, BotService сохраняет его в `bot_builds.version_id` и ставит статус `training`.
-3. JobService управляет заморозкой средств и публикует задачу воркеру.
-4. После завершения BotService получает `queue.jobComplete`, обновляет `bot_builds.status` и инициирует деплой тестовой модели.
-
-## Флоу инференса
-
-**Production:** `POST /bots/{id}/inference` → проверяет `api_key` → проверяет статус `ready` → вызывает `ModelRouter POST /infer {version_id}` → возвращает результат.
-
-**Test (playground):** `POST /bots/{id}/playground/infer` → вызывает `ModelRouter POST /infer {is_test: true, version_id}` → если 503 (модель не загружена) — возвращает ошибку клиенту.
