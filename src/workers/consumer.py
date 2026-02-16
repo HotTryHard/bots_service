@@ -1,6 +1,7 @@
 """
 RabbitMQ-консьюмер для queue.jobComplete.
-При success создаёт/обновляет бота и билды в БД, публикует queue.deployModel.
+При success (flow=create/update) создаёт/обновляет бота и билды в БД, запускает deploy джобу.
+При success (flow=deploy, is_test=False) обновляет production build.
 При failure удаляет новый датасет из YCS.
 """
 import asyncio
@@ -10,7 +11,6 @@ import aio_pika
 from src.config import settings
 from src.database import get_pool
 from src.repositories.bots import BotRepository
-from src.rabbitmq import publish_deploy_model
 from src import storage, job_client
 
 
@@ -31,45 +31,77 @@ async def _handle_job_complete(message: aio_pika.IncomingMessage) -> None:
             print(f"BotService consumer: job {job_id_str} has no data")
             return
 
-        bot_id = uuid.UUID(jd["bot_id"])
-        version_id = uuid.UUID(job_id_str)
+        flow = jd.get("flow")
 
-        async with get_pool().acquire() as conn:
-            repo = BotRepository(conn)
+        if flow in ("create", "update"):
+            bot_id = uuid.UUID(jd["bot_id"])
+            version_id = uuid.UUID(job_id_str)
+            owner_id_str = jd.get("owner_id") or str(bot_id)
 
-            if reason == "success":
-                if jd["flow"] == "create":
-                    await repo.insert_bot_with_builds(
-                        bot_id=bot_id,
-                        owner_id=uuid.UUID(jd["owner_id"]),
-                        name=jd["name"],
-                        model_type=jd["model_type"],
-                        test_dataset_path=jd["dataset_path"],
-                        test_settings=jd["settings"] or {},
-                        test_version_id=version_id,
+            async with get_pool().acquire() as conn:
+                repo = BotRepository(conn)
+
+                if reason == "success":
+                    if flow == "create":
+                        await repo.insert_bot_with_builds(
+                            bot_id=bot_id,
+                            owner_id=uuid.UUID(jd["owner_id"]),
+                            name=jd["name"],
+                            model_type=jd["model_type"],
+                            test_dataset_path=jd["dataset_path"],
+                            test_settings=jd["settings"] or {},
+                            test_version_id=version_id,
+                        )
+                    else:  # update
+                        if jd.get("old_dataset_path"):
+                            await asyncio.to_thread(storage.delete_object, jd["old_dataset_path"])
+                        await repo.update_build_on_success(
+                            bot_id=bot_id,
+                            target=jd["target"],
+                            dataset_path=jd["dataset_path"],
+                            settings=jd["settings"] or {},
+                            version_id=version_id,
+                        )
+
+                    await job_client.create_job(
+                        entity_id=str(bot_id),
+                        job_type="deploy",
+                        user_id=owner_id_str,
+                        amount=0.0,
+                        data={
+                            "flow": "deploy",
+                            "model_id": str(bot_id),
+                            "model_type": jd["model_type"],
+                            "is_test": True,
+                            "version_id": job_id_str,
+                            "dataset_path": jd["dataset_path"],
+                            "settings": jd["settings"] or {},
+                            "owner_id": owner_id_str,
+                        },
                     )
-                else:  # update
-                    if jd.get("old_dataset_path"):
-                        await asyncio.to_thread(storage.delete_object, jd["old_dataset_path"])
+                    print(f"BotService consumer: job {job_id_str} success, flow={flow}")
+                else:
+                    await asyncio.to_thread(storage.delete_object, jd["dataset_path"])
+                    print(f"BotService consumer: job {job_id_str} {reason}, dataset cleaned up")
+
+        elif flow == "deploy":
+            if reason == "success" and not jd.get("is_test", True):
+                bot_id = uuid.UUID(jd["model_id"])
+                version_id = uuid.UUID(jd["version_id"])
+                async with get_pool().acquire() as conn:
+                    repo = BotRepository(conn)
                     await repo.update_build_on_success(
                         bot_id=bot_id,
-                        target=jd["target"],
+                        target="production",
                         dataset_path=jd["dataset_path"],
                         settings=jd["settings"] or {},
                         version_id=version_id,
                     )
-
-                await publish_deploy_model({
-                    "model_id": str(bot_id),
-                    "model_type": jd["model_type"],
-                    "is_test": True,
-                    "version_id": job_id_str,
-                    "settings": jd["settings"] or {},
-                })
-                print(f"BotService consumer: job {job_id_str} success, flow={jd['flow']}")
+                print(f"BotService consumer: deploy job {job_id_str} success, production build updated")
             else:
-                await asyncio.to_thread(storage.delete_object, jd["dataset_path"])
-                print(f"BotService consumer: job {job_id_str} {reason}, dataset cleaned up")
+                print(f"BotService consumer: deploy job {job_id_str} flow=deploy is_test={jd.get('is_test')} reason={reason} — no DB action")
+        else:
+            print(f"BotService consumer: unknown flow={flow} for job {job_id_str}")
 
 
 async def start_consumer() -> None:

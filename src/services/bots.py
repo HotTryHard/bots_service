@@ -97,6 +97,7 @@ class BotService:
             data={
                 "flow": "update",
                 "bot_id": str(bot_id),
+                "owner_id": str(bot["owner_id"]),
                 "model_type": bot["model_type"],
                 "target": "test",
                 "dataset_path": dataset_path,

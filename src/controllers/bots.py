@@ -9,6 +9,7 @@ from src.config import settings
 from src.database import get_pool
 from src.services.bots import BotService
 from src.repositories.bots import BotRepository
+from src import job_client
 from src.dtos.bots import (
     BotResponse, BotBuildResponse,
     TrainStartedResponse,
@@ -130,6 +131,48 @@ async def update_bot(
             test_dataset=test_bytes,
             test_settings=settings_dict,
         )
+
+    return TrainStartedResponse(job_id=result["job_id"])
+
+
+@router.post("/{bot_id}/deploy-to-production", response_model=TrainStartedResponse, status_code=202)
+async def deploy_to_production(
+    bot_id: uuid.UUID,
+    token: Annotated[dict, Depends(require_roles("user"))],
+):
+    owner_id = uuid.UUID(token["user_id"])
+    async with get_pool().acquire() as conn:
+        repo = BotRepository(conn)
+        bot = await repo.get_bot(bot_id)
+        if bot is None or bot["owner_id"] != owner_id:
+            raise HTTPException(404, "bot_not_found")
+        build = await repo.get_build(bot_id, "test")
+        if build is None or build["version_id"] is None:
+            raise HTTPException(400, "test_model_not_ready")
+
+        settings_val = build["settings"] or {}
+        if isinstance(settings_val, str):
+            settings_val = json.loads(settings_val)
+
+        try:
+            result = await job_client.create_job(
+                entity_id=str(bot_id),
+                job_type="deploy",
+                user_id=str(owner_id),
+                amount=0.0,
+                data={
+                    "flow": "deploy",
+                    "model_id": str(bot_id),
+                    "model_type": bot["model_type"],
+                    "is_test": False,
+                    "version_id": str(build["version_id"]),
+                    "dataset_path": build["dataset_path"],
+                    "settings": settings_val,
+                    "owner_id": str(owner_id),
+                },
+            )
+        except Exception:
+            raise HTTPException(409, "job_already_running")
 
     return TrainStartedResponse(job_id=result["job_id"])
 
