@@ -26,8 +26,18 @@ CREATE TABLE IF NOT EXISTS bots.bot_builds (
     UNIQUE (bot_id, target)
 );
 
-CREATE INDEX IF NOT EXISTS idx_bots_user_id
-    ON bots.bots(user_id);
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'bots'
+          AND table_name   = 'bots'
+          AND column_name  = 'user_id'
+    ) THEN
+        CREATE INDEX IF NOT EXISTS idx_bots_user_id ON bots.bots(user_id);
+    END IF;
+END;
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_bot_builds_bot_id
     ON bots.bot_builds(bot_id);

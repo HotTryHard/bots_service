@@ -1,6 +1,5 @@
 import uuid
 import jwt
-from typing import Annotated
 from fastapi import Header, HTTPException, Request
 
 from src.config import settings
@@ -9,7 +8,7 @@ from src.config import settings
 def require_roles(*roles: str):
     async def dependency(
         request: Request,
-        authorization: Annotated[str, Header()],
+        authorization: str = Header(),
     ) -> dict:
         if not authorization.startswith("Bearer "):
             raise HTTPException(status_code=401, detail="unauthorized")
