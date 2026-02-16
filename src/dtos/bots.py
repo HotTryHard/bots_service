@@ -1,4 +1,4 @@
-﻿import uuid
+import uuid
 from datetime import datetime
 from pydantic import BaseModel
 
@@ -17,7 +17,8 @@ class BotBuildResponse(BaseModel):
     id: uuid.UUID
     target: str           # production | test
     dataset_path: str | None
-    job_id: uuid.UUID | None
+    version_id: uuid.UUID | None
+    settings: dict | None
     status: str           # untrained | training | ready | failed
     updated_at: datetime
 

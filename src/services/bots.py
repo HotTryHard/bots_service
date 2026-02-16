@@ -1,6 +1,5 @@
-﻿import uuid
+import uuid
 from decimal import Decimal
-from fastapi import UploadFile
 import asyncpg
 from src.repositories.bots import BotRepository
 from src import storage, job_client
@@ -22,7 +21,6 @@ class BotService:
         owner_id: uuid.UUID,
         name: str,
         model_type: str,
-        production_dataset: bytes | None,
         test_dataset: bytes | None,
     ) -> asyncpg.Record:
         async with self.conn.transaction():
@@ -37,15 +35,9 @@ class BotService:
             await self.repo.insert_build(bot_id, target="production")
             await self.repo.insert_build(bot_id, target="test")
 
-        # Загружаем датасеты в YCS если переданы
+        # Загружаем датасет для test-билда если передан
         # Делаем после коммита — если YCS упадёт, бот уже создан,
         # датасет можно загрузить через PUT /bots/{id}
-        if production_dataset:
-            path = f"datasets/{bot_id}/production"
-            storage.upload_dataset(production_dataset, path)
-            async with self.conn.transaction():
-                await self.repo.update_build_dataset(bot_id, "production", path)
-
         if test_dataset:
             path = f"datasets/{bot_id}/test"
             storage.upload_dataset(test_dataset, path)
@@ -65,8 +57,8 @@ class BotService:
         bot_id: uuid.UUID,
         name: str,
         model_type: str,
-        production_dataset: bytes | None,
         test_dataset: bytes | None,
+        test_settings: dict | None,
     ) -> asyncpg.Record | None:
         bot = await self.repo.get_bot(bot_id)
         if bot is None:
@@ -75,17 +67,15 @@ class BotService:
         async with self.conn.transaction():
             updated = await self.repo.update_bot(bot_id, name, model_type)
 
-        if production_dataset:
-            path = f"datasets/{bot_id}/production"
-            storage.upload_dataset(production_dataset, path)
-            async with self.conn.transaction():
-                await self.repo.update_build_dataset(bot_id, "production", path)
-
         if test_dataset:
             path = f"datasets/{bot_id}/test"
             storage.upload_dataset(test_dataset, path)
             async with self.conn.transaction():
                 await self.repo.update_build_dataset(bot_id, "test", path)
+
+        if test_settings is not None:
+            async with self.conn.transaction():
+                await self.repo.update_build_settings(bot_id, "test", test_settings)
 
         return updated
 
@@ -94,8 +84,7 @@ class BotService:
         if bot is None:
             return
 
-        # Удаляем датасеты из YCS
-        storage.delete_object(f"datasets/{bot_id}/production")
+        # Удаляем датасет из YCS
         storage.delete_object(f"datasets/{bot_id}/test")
 
         # CASCADE удалит bot_builds автоматически
@@ -106,14 +95,13 @@ class BotService:
     async def train(
         self,
         bot_id: uuid.UUID,
-        target: str,
         user_id: uuid.UUID,
     ) -> str:
         bot = await self.repo.get_bot(bot_id)
         if bot is None:
             raise ValueError("bot_not_found")
 
-        build = await self.repo.get_build(bot_id, target)
+        build = await self.repo.get_build(bot_id, "test")
         if build is None:
             raise ValueError("build_not_found")
 
@@ -123,6 +111,19 @@ class BotService:
         if build["status"] == "training":
             raise ValueError("already_training")
 
+        # Читаем settings из test-билда
+        import json
+        raw_settings = build["settings"]
+        if isinstance(raw_settings, str):
+            try:
+                build_settings = json.loads(raw_settings)
+            except Exception:
+                build_settings = {}
+        elif isinstance(raw_settings, dict):
+            build_settings = raw_settings
+        else:
+            build_settings = {}
+
         # Создаём джобу в job_service
         result = await job_client.create_job(
             entity_id=str(bot_id),
@@ -131,14 +132,15 @@ class BotService:
             amount=float(TRAIN_COST),
             data={
                 "bot_id": str(bot_id),
-                "target": target,
+                "target": "test",
                 "dataset_path": build["dataset_path"],
                 "model_type": bot["model_type"],
+                "settings": build_settings,
             },
         )
 
-        job_id = uuid.UUID(result["job_id"])
-        await self.repo.update_build_training(bot_id, target, job_id)
+        version_id = uuid.UUID(result["job_id"])
+        await self.repo.update_build_training(bot_id, "test", version_id)
 
         return result["job_id"]
 

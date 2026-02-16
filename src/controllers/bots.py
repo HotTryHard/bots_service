@@ -1,4 +1,5 @@
 import uuid
+import json
 import httpx
 from typing import Annotated
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header
@@ -17,6 +18,17 @@ from src.dtos.bots import (
 router = APIRouter()
 
 
+def _format_build(b) -> dict:
+    d = dict(b)
+    # settings may be returned as JSON string by asyncpg if codec not registered
+    if isinstance(d.get("settings"), str):
+        try:
+            d["settings"] = json.loads(d["settings"])
+        except Exception:
+            d["settings"] = None
+    return d
+
+
 def _format_bot(bot, builds) -> dict:
     return {
         "id": bot["id"],
@@ -26,7 +38,7 @@ def _format_bot(bot, builds) -> dict:
         "api_key": bot["api_key"],
         "created_at": bot["created_at"],
         "updated_at": bot["updated_at"],
-        "builds": [dict(b) for b in builds],
+        "builds": [_format_build(b) for b in builds],
     }
 
 
@@ -41,11 +53,9 @@ async def create_bot(
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
     model_type: str = Form(...),
-    production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
 ):
     owner_id = uuid.UUID(token["user_id"])
-    prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
 
     async with get_pool().acquire() as conn:
@@ -54,7 +64,6 @@ async def create_bot(
             owner_id=owner_id,
             name=name,
             model_type=model_type,
-            production_dataset=prod_bytes,
             test_dataset=test_bytes,
         )
         repo = BotRepository(conn)
@@ -98,12 +107,18 @@ async def update_bot(
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
     model_type: str = Form(...),
-    production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
+    test_settings: str = Form(default=None),
 ):
     owner_id = uuid.UUID(token["user_id"])
-    prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
+
+    settings_dict = None
+    if test_settings is not None:
+        try:
+            settings_dict = json.loads(test_settings)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="test_settings must be valid JSON")
 
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
@@ -116,8 +131,8 @@ async def update_bot(
             bot_id=bot_id,
             name=name,
             model_type=model_type,
-            production_dataset=prod_bytes,
             test_dataset=test_bytes,
+            test_settings=settings_dict,
         )
         builds = await repo.get_builds(bot_id)
 
@@ -148,8 +163,11 @@ async def train_bot(
     body: TrainRequest,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    if body.target not in ("production", "test"):
-        raise HTTPException(status_code=400, detail="target must be production or test")
+    if body.target == "production":
+        raise HTTPException(status_code=403, detail="production_build_is_immutable")
+
+    if body.target != "test":
+        raise HTTPException(status_code=400, detail="target must be test")
 
     owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
@@ -162,7 +180,6 @@ async def train_bot(
         try:
             job_id = await service.train(
                 bot_id=bot_id,
-                target=body.target,
                 user_id=owner_id,
             )
         except ValueError as e:
@@ -197,7 +214,7 @@ async def inference(
                 "/infer",
                 json={
                     "bot_id": str(bot_id),
-                    "job_id": str(build["job_id"]),
+                    "version_id": str(build["version_id"]),
                     "text": body.text,
                 },
                 headers=_system_auth_headers(),
@@ -236,7 +253,7 @@ async def playground_start(
         async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
             response = await client.post(
                 "/start-test-instance",
-                json={"bot_id": str(bot_id), "job_id": str(build["job_id"])},
+                json={"bot_id": str(bot_id), "version_id": str(build["version_id"])},
                 headers=_system_auth_headers(),
                 timeout=10.0,
             )
@@ -297,7 +314,7 @@ async def playground_infer(
                 "/infer-test",
                 json={
                     "bot_id": str(bot_id),
-                    "job_id": str(build["job_id"]),
+                    "version_id": str(build["version_id"]),
                     "text": body.text,
                 },
                 headers=_system_auth_headers(),
