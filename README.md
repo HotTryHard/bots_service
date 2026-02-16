@@ -6,7 +6,7 @@
 
 - **Python 3.11** / **FastAPI** / **uvicorn** — порт `8002`
 - **PostgreSQL 16** (схема `bots`) — asyncpg без ORM
-- **RabbitMQ** — aio-pika (слушает `queue.jobComplete`, публикует `queue.deployModel`)
+- **RabbitMQ** — aio-pika (слушает `queue.jobComplete`)
 - **Yandex Cloud Storage** — хранение датасетов (boto3)
 - **JobService** — HTTP-клиент для создания и опроса задач обучения
 
@@ -42,6 +42,7 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 | `GET` | `/bots/{bot_id}` | Получить бота с билдами |
 | `PUT` | `/bots/{bot_id}` | Обновить имя бота и запустить обучение с новым датасетом |
 | `DELETE` | `/bots/{bot_id}` | Удалить бота |
+| `POST` | `/bots/{bot_id}/deploy-to-production` | Продвинуть обученную test-модель в production |
 
 **`POST /bots` — поля формы:**
 
@@ -117,25 +118,9 @@ Content-Type: application/json
 - Запрашивает данные джобы из JobService (`GET /jobs/{job_id}`)
 - Если `reason == "success"` и `flow == "create"` — создаёт бота с обоими билдами в одной транзакции
 - Если `reason == "success"` и `flow == "update"` — обновляет тест-билд, удаляет старый датасет из YCS
-- При успехе публикует `queue.deployModel`
-- Если `reason != "success"` — удаляет новый датасет из YCS (билд не изменился)
-
-### Публикует
-
-| Очередь | Описание |
-|---|---|
-| `queue.deployModel` | Запрос на деплой тестовой модели после обучения |
-
-**`queue.deployModel` payload:**
-```json
-{
-  "model_id": "<bot_id>",
-  "model_type": "fasttext",
-  "is_test": true,
-  "version_id": "<job_id>",
-  "settings": {"wordNGrams": 3}
-}
-```
+- При успехе создаёт deploy-джобу (`job_type="deploy"`, `is_test=true`) через JobService — тест-модель деплоится по стандартному job-флоу
+- Если `reason == "success"` и `flow == "deploy"` и `is_test=false` — обновляет production билд в БД
+- Если `reason != "success"` и `flow in ("create", "update")` — удаляет новый датасет из YCS (билд не изменился)
 
 ## Схема базы данных
 
@@ -167,7 +152,7 @@ bot_builds
 
 Каждый бот имеет ровно **два** билда, создаваемых при **первом успешном обучении**:
 
-- **production** — доступен для инференса через `api_key` из внешних систем. Обновляется отдельным флоу (в будущем).
+- **production** — доступен для инференса через `api_key` из внешних систем. Обновляется через `POST /bots/{id}/deploy-to-production`.
 - **test** — используется в playground. Обновляется через `PUT /bots/{id}`.
 
 Поле `version_id` в `bot_builds` хранит `job_id` последнего успешного обучения. Файл модели в YCS: `model_{version_id}.bin`.
@@ -184,7 +169,7 @@ POST /bots (name, model_type, test_dataset REQUIRED)
 
 queue.jobComplete (reason=success, flow=create)
     ├── insert bots + insert bot_builds(production) + insert bot_builds(test) — одна транзакция
-    └── publish queue.deployModel
+    └── create_job(job_type="deploy", is_test=true, version_id=job_id)
 
 queue.jobComplete (reason=failed/cancel)
     └── delete dataset_path from YCS   ← бот так и не появится в БД
@@ -203,10 +188,26 @@ PUT /bots/{id} (name, test_dataset REQUIRED, test_settings?)
 queue.jobComplete (reason=success, flow=update)
     ├── delete old_dataset_path from YCS
     ├── update bot_builds(test): dataset_path, version_id, settings
-    └── publish queue.deployModel
+    └── create_job(job_type="deploy", is_test=true, version_id=job_id)
 
 queue.jobComplete (reason=failed/cancel)
     └── delete new dataset_path from YCS   ← билд не изменился
+```
+
+## Флоу deploy-to-production
+
+```
+POST /bots/{id}/deploy-to-production
+    ├── get bot_builds(test) — проверяем version_id IS NOT NULL
+    ├── create_job(job_type="deploy", amount=0, is_test=false,
+    │            version_id=build["version_id"])
+    └── return 202 {job_id}
+
+queue.jobComplete (reason=success, flow=deploy, is_test=false)
+    └── update bot_builds(production): version_id, dataset_path, settings
+
+queue.jobComplete (reason=failed/cancel, flow=deploy)
+    └── production билд не изменился
 ```
 
 ## Флоу инференса
@@ -231,7 +232,7 @@ bots_service/
     ├── migrate.py                # run_migrations()
     ├── storage.py                # YCS: upload/delete датасетов
     ├── job_client.py             # HTTP-клиент к JobService
-    ├── rabbitmq.py               # RabbitMQ: publish_deploy_model()
+    ├── rabbitmq.py               # RabbitMQ: init_rabbitmq()
     ├── controllers/bots.py       # APIRouter /bots/*
     ├── dtos/bots.py              # Pydantic модели
     ├── repositories/bots.py      # SQL-запросы
