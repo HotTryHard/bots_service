@@ -1,11 +1,11 @@
 import uuid
+import json
 from decimal import Decimal
 import asyncpg
 from src.repositories.bots import BotRepository
 from src import storage, job_client
-from src.config import settings
 
-TRAIN_COST = Decimal("10.0")  # стоимость обучения — вынести в config если нужно
+TRAIN_COST = Decimal("10.0")
 
 
 class BotService:
@@ -21,30 +21,33 @@ class BotService:
         owner_id: uuid.UUID,
         name: str,
         model_type: str,
-        test_dataset: bytes | None,
-    ) -> asyncpg.Record:
-        async with self.conn.transaction():
-            bot = await self.repo.insert_bot(
-                owner_id=owner_id,
-                name=name,
-                model_type=model_type,
-            )
-            bot_id = bot["id"]
+        test_dataset: bytes,
+    ) -> dict:
+        bot_id = uuid.uuid4()
+        upload_id = uuid.uuid4()
+        dataset_path = f"datasets/{bot_id}/{upload_id}"
 
-            # Создаём два билда сразу
-            await self.repo.insert_build(bot_id, target="production")
-            await self.repo.insert_build(bot_id, target="test")
+        storage.upload_dataset(test_dataset, dataset_path)
 
-        # Загружаем датасет для test-билда если передан
-        # Делаем после коммита — если YCS упадёт, бот уже создан,
-        # датасет можно загрузить через PUT /bots/{id}
-        if test_dataset:
-            path = f"datasets/{bot_id}/test"
-            storage.upload_dataset(test_dataset, path)
-            async with self.conn.transaction():
-                await self.repo.update_build_dataset(bot_id, "test", path)
+        result = await job_client.create_job(
+            entity_id=str(bot_id),
+            job_type="train",
+            user_id=str(owner_id),
+            amount=float(TRAIN_COST),
+            data={
+                "flow": "create",
+                "bot_id": str(bot_id),
+                "owner_id": str(owner_id),
+                "name": name,
+                "model_type": model_type,
+                "target": "test",
+                "dataset_path": dataset_path,
+                "settings": {},
+                "old_dataset_path": None,
+            },
+        )
 
-        return await self.repo.get_bot(bot_id)
+        return {"job_id": result["job_id"], "bot_id": str(bot_id)}
 
     async def get_bot(self, bot_id: uuid.UUID) -> asyncpg.Record | None:
         return await self.repo.get_bot(bot_id)
@@ -56,93 +59,64 @@ class BotService:
         self,
         bot_id: uuid.UUID,
         name: str,
-        model_type: str,
-        test_dataset: bytes | None,
+        test_dataset: bytes,
         test_settings: dict | None,
-    ) -> asyncpg.Record | None:
+    ) -> dict | None:
         bot = await self.repo.get_bot(bot_id)
         if bot is None:
             return None
 
+        build = await self.repo.get_build(bot_id, "test")
+        old_dataset_path = build["dataset_path"] if build else None
+
         async with self.conn.transaction():
-            updated = await self.repo.update_bot(bot_id, name, model_type)
+            await self.repo.update_bot(bot_id, name)
 
-        if test_dataset:
-            path = f"datasets/{bot_id}/test"
-            storage.upload_dataset(test_dataset, path)
-            async with self.conn.transaction():
-                await self.repo.update_build_dataset(bot_id, "test", path)
+        upload_id = uuid.uuid4()
+        dataset_path = f"datasets/{bot_id}/{upload_id}"
+        storage.upload_dataset(test_dataset, dataset_path)
 
-        if test_settings is not None:
-            async with self.conn.transaction():
-                await self.repo.update_build_settings(bot_id, "test", test_settings)
+        current_settings: dict = {}
+        if build and build["settings"]:
+            raw = build["settings"]
+            if isinstance(raw, str):
+                try:
+                    current_settings = json.loads(raw)
+                except Exception:
+                    current_settings = {}
+            elif isinstance(raw, dict):
+                current_settings = raw
 
-        return updated
+        effective_settings = test_settings if test_settings is not None else current_settings
+
+        result = await job_client.create_job(
+            entity_id=str(bot_id),
+            job_type="train",
+            user_id=str(bot["owner_id"]),
+            amount=float(TRAIN_COST),
+            data={
+                "flow": "update",
+                "bot_id": str(bot_id),
+                "model_type": bot["model_type"],
+                "target": "test",
+                "dataset_path": dataset_path,
+                "settings": effective_settings,
+                "old_dataset_path": old_dataset_path,
+            },
+        )
+
+        return {"job_id": result["job_id"]}
 
     async def delete_bot(self, bot_id: uuid.UUID):
         bot = await self.repo.get_bot(bot_id)
         if bot is None:
             return
 
-        # Удаляем датасет из YCS
-        storage.delete_object(f"datasets/{bot_id}/test")
-
-        # CASCADE удалит bot_builds автоматически
-        await self.repo.delete_bot(bot_id)
-
-    # ── Обучение ──────────────────────────────────────────────────
-
-    async def train(
-        self,
-        bot_id: uuid.UUID,
-        user_id: uuid.UUID,
-    ) -> str:
-        bot = await self.repo.get_bot(bot_id)
-        if bot is None:
-            raise ValueError("bot_not_found")
-
         build = await self.repo.get_build(bot_id, "test")
-        if build is None:
-            raise ValueError("build_not_found")
+        if build and build["dataset_path"]:
+            storage.delete_object(build["dataset_path"])
 
-        if build["dataset_path"] is None:
-            raise ValueError("dataset_not_uploaded")
-
-        if build["status"] == "training":
-            raise ValueError("already_training")
-
-        # Читаем settings из test-билда
-        import json
-        raw_settings = build["settings"]
-        if isinstance(raw_settings, str):
-            try:
-                build_settings = json.loads(raw_settings)
-            except Exception:
-                build_settings = {}
-        elif isinstance(raw_settings, dict):
-            build_settings = raw_settings
-        else:
-            build_settings = {}
-
-        # Создаём джобу в job_service
-        result = await job_client.create_job(
-            entity_id=str(bot_id),
-            job_type="train",
-            user_id=str(user_id),
-            amount=float(TRAIN_COST),
-            data={
-                "bot_id": str(bot_id),
-                "target": "test",
-                "dataset_path": build["dataset_path"],
-                "model_type": bot["model_type"],
-                "settings": build_settings,
-            },
-        )
-
-        version_id = uuid.UUID(result["job_id"])
-        await self.repo.update_build_training(bot_id, "test", version_id)
-
-        return result["job_id"]
+        await self.repo.delete_bot(bot_id)
 
     # ── Инференс ──────────────────────────────────────────────────
 
@@ -157,6 +131,6 @@ class BotService:
         self, bot_id: uuid.UUID
     ) -> asyncpg.Record | None:
         build = await self.repo.get_build(bot_id, "production")
-        if build is None or build["status"] != "ready":
+        if build is None or build["version_id"] is None:
             return None
         return build
