@@ -6,7 +6,7 @@ _pool: asyncpg.Pool | None = None
 async def create_pool():
     global _pool
     _pool = await asyncpg.create_pool(
-        dsn=settings.database_url,
+        dsn=settings.bots_database_url,
         min_size=2,
         max_size=10,
     )

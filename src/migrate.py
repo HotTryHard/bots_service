@@ -8,7 +8,7 @@ async def run_migrations():
     for filename in sorted(os.listdir(MIGRATIONS_DIR)):
         if not filename.endswith(".sql"):
             continue
-        with open(os.path.join(MIGRATIONS_DIR, filename)) as f:
+        with open(os.path.join(MIGRATIONS_DIR, filename), 'r', encoding='utf-8-sig') as f:
             sql = f.read()
         async with pool.acquire() as conn:
             await conn.execute(sql)
