@@ -1,0 +1,16 @@
+﻿from pydantic_settings import BaseSettings
+
+class Settings(BaseSettings):
+    database_url: str
+    rabbitmq_url: str
+    job_service_url: str
+    model_router_url: str
+    ycs_bucket: str
+    ycs_key_id: str
+    ycs_key_secret: str
+    ycs_endpoint: str = "https://storage.yandexcloud.net"
+
+    class Config:
+        env_file = ".env"
+
+settings = Settings()

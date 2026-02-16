@@ -1,7 +1,31 @@
+import asyncio
+import uvicorn
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from src.database import create_pool, close_pool
+from src.migrate import run_migrations
+from src.job_client import create_client, close_client
+from src.controllers.bots import router
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await create_pool()
+    await run_migrations()
+    await create_client()
+    yield
+    await close_client()
+    await close_pool()
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(router)
+
 
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8002)

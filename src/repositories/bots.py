@@ -1,0 +1,163 @@
+﻿import uuid
+import asyncpg
+
+
+class BotRepository:
+
+    def __init__(self, conn: asyncpg.Connection):
+        self.conn = conn
+
+    # ── Bots ──────────────────────────────────────────────────────
+
+    async def insert_bot(
+        self,
+        user_id: uuid.UUID,
+        name: str,
+        model_type: str,
+    ) -> asyncpg.Record:
+        return await self.conn.fetchrow(
+            """
+            INSERT INTO bots.bots (user_id, name, model_type)
+            VALUES ($1, $2, $3)
+            RETURNING id, user_id, name, model_type, api_key, created_at, updated_at
+            """,
+            user_id,
+            name,
+            model_type,
+        )
+
+    async def get_bot(self, bot_id: uuid.UUID) -> asyncpg.Record | None:
+        return await self.conn.fetchrow(
+            """
+            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            FROM bots.bots
+            WHERE id = $1
+            """,
+            bot_id,
+        )
+
+    async def get_bot_by_api_key(self, api_key: uuid.UUID) -> asyncpg.Record | None:
+        return await self.conn.fetchrow(
+            """
+            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            FROM bots.bots
+            WHERE api_key = $1
+            """,
+            api_key,
+        )
+
+    async def get_bots_by_user(self, user_id: uuid.UUID) -> list[asyncpg.Record]:
+        return await self.conn.fetch(
+            """
+            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            FROM bots.bots
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            """,
+            user_id,
+        )
+
+    async def update_bot(
+        self,
+        bot_id: uuid.UUID,
+        name: str,
+        model_type: str,
+    ) -> asyncpg.Record | None:
+        return await self.conn.fetchrow(
+            """
+            UPDATE bots.bots
+            SET name = $2, model_type = $3, updated_at = now()
+            WHERE id = $1
+            RETURNING id, user_id, name, model_type, api_key, created_at, updated_at
+            """,
+            bot_id,
+            name,
+            model_type,
+        )
+
+    async def delete_bot(self, bot_id: uuid.UUID):
+        await self.conn.execute(
+            "DELETE FROM bots.bots WHERE id = $1",
+            bot_id,
+        )
+
+    # ── BotBuilds ─────────────────────────────────────────────────
+
+    async def insert_build(
+        self, bot_id: uuid.UUID, target: str
+    ) -> asyncpg.Record:
+        return await self.conn.fetchrow(
+            """
+            INSERT INTO bots.bot_builds (bot_id, target)
+            VALUES ($1, $2)
+            RETURNING id, bot_id, target, dataset_path, job_id, status, updated_at
+            """,
+            bot_id,
+            target,
+        )
+
+    async def get_build(
+        self, bot_id: uuid.UUID, target: str
+    ) -> asyncpg.Record | None:
+        return await self.conn.fetchrow(
+            """
+            SELECT id, bot_id, target, dataset_path, job_id, status, updated_at
+            FROM bots.bot_builds
+            WHERE bot_id = $1 AND target = $2
+            """,
+            bot_id,
+            target,
+        )
+
+    async def get_builds(self, bot_id: uuid.UUID) -> list[asyncpg.Record]:
+        return await self.conn.fetch(
+            """
+            SELECT id, bot_id, target, dataset_path, job_id, status, updated_at
+            FROM bots.bot_builds
+            WHERE bot_id = $1
+            ORDER BY target
+            """,
+            bot_id,
+        )
+
+    async def update_build_dataset(
+        self, bot_id: uuid.UUID, target: str, dataset_path: str
+    ):
+        await self.conn.execute(
+            """
+            UPDATE bots.bot_builds
+            SET dataset_path = $3, updated_at = now()
+            WHERE bot_id = $1 AND target = $2
+            """,
+            bot_id,
+            target,
+            dataset_path,
+        )
+
+    async def update_build_training(
+        self, bot_id: uuid.UUID, target: str, job_id: uuid.UUID
+    ):
+        await self.conn.execute(
+            """
+            UPDATE bots.bot_builds
+            SET job_id = $3, status = 'training', updated_at = now()
+            WHERE bot_id = $1 AND target = $2
+            """,
+            bot_id,
+            target,
+            job_id,
+        )
+
+    async def update_build_status(
+        self, bot_id: uuid.UUID, target: str, status: str
+    ):
+        await self.conn.execute(
+            """
+            UPDATE bots.bot_builds
+            SET status = $3, updated_at = now()
+            WHERE bot_id = $1 AND target = $2
+            """,
+            bot_id,
+            target,
+            status,
+        )
