@@ -24,7 +24,7 @@ class BotBuildResponse(BaseModel):
 
 class BotResponse(BaseModel):
     id: uuid.UUID
-    user_id: uuid.UUID
+    owner_id: uuid.UUID
     name: str
     model_type: str
     api_key: uuid.UUID

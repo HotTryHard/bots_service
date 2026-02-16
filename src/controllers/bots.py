@@ -1,8 +1,10 @@
-﻿import uuid
+import uuid
 import httpx
-from fastapi import APIRouter, HTTPException, Header, UploadFile, File, Form
-from fastapi.responses import JSONResponse
 from typing import Annotated
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header
+
+from src.auth import require_roles
+from src.config import settings
 from src.database import get_pool
 from src.services.bots import BotService
 from src.repositories.bots import BotRepository
@@ -11,7 +13,6 @@ from src.dtos.bots import (
     TrainRequest, TrainResponse,
     InferRequest, InferResponse,
 )
-from src.config import settings
 
 router = APIRouter(prefix="/bots")
 
@@ -19,7 +20,7 @@ router = APIRouter(prefix="/bots")
 def _format_bot(bot, builds) -> dict:
     return {
         "id": bot["id"],
-        "user_id": bot["user_id"],
+        "owner_id": bot["owner_id"],
         "name": bot["name"],
         "model_type": bot["model_type"],
         "api_key": bot["api_key"],
@@ -29,25 +30,28 @@ def _format_bot(bot, builds) -> dict:
     }
 
 
+def _system_auth_headers() -> dict:
+    return {"Authorization": f"Bearer {settings.system_token}"}
+
+
 # ── CRUD ─────────────────────────────────────────────────────────
 
 @router.post("", response_model=BotResponse, status_code=201)
 async def create_bot(
-    # user_id передаётся из заголовка — nginx проксирует его после
-    # валидации JWT в users_service (или middleware)
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
     model_type: str = Form(...),
     production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
 ):
+    owner_id = uuid.UUID(token["sub"])
     prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
 
     async with get_pool().acquire() as conn:
         service = BotService(conn)
         bot = await service.create_bot(
-            user_id=uuid.UUID(x_user_id),
+            owner_id=owner_id,
             name=name,
             model_type=model_type,
             production_dataset=prod_bytes,
@@ -60,11 +64,12 @@ async def create_bot(
 
 
 @router.get("", response_model=list[BotResponse])
-async def get_bots(x_user_id: Annotated[str, Header()]):
+async def get_bots(token: Annotated[dict, Depends(require_roles("user"))]):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         service = BotService(conn)
         repo = BotRepository(conn)
-        bots = await service.get_bots(uuid.UUID(x_user_id))
+        bots = await service.get_bots(owner_id)
         result = []
         for bot in bots:
             builds = await repo.get_builds(bot["id"])
@@ -73,11 +78,15 @@ async def get_bots(x_user_id: Annotated[str, Header()]):
 
 
 @router.get("/{bot_id}", response_model=BotResponse)
-async def get_bot(bot_id: uuid.UUID, x_user_id: Annotated[str, Header()]):
+async def get_bot(
+    bot_id: uuid.UUID,
+    token: Annotated[dict, Depends(require_roles("user"))],
+):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
         builds = await repo.get_builds(bot_id)
     return _format_bot(bot, builds)
@@ -86,19 +95,20 @@ async def get_bot(bot_id: uuid.UUID, x_user_id: Annotated[str, Header()]):
 @router.put("/{bot_id}", response_model=BotResponse)
 async def update_bot(
     bot_id: uuid.UUID,
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
     model_type: str = Form(...),
     production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
 ):
+    owner_id = uuid.UUID(token["sub"])
     prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
 
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         existing = await repo.get_bot(bot_id)
-        if existing is None or existing["user_id"] != uuid.UUID(x_user_id):
+        if existing is None or existing["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
         service = BotService(conn)
@@ -115,11 +125,15 @@ async def update_bot(
 
 
 @router.delete("/{bot_id}", status_code=204)
-async def delete_bot(bot_id: uuid.UUID, x_user_id: Annotated[str, Header()]):
+async def delete_bot(
+    bot_id: uuid.UUID,
+    token: Annotated[dict, Depends(require_roles("user"))],
+):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
         service = BotService(conn)
@@ -132,15 +146,16 @@ async def delete_bot(bot_id: uuid.UUID, x_user_id: Annotated[str, Header()]):
 async def train_bot(
     bot_id: uuid.UUID,
     body: TrainRequest,
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
 ):
     if body.target not in ("production", "test"):
         raise HTTPException(status_code=400, detail="target must be production or test")
 
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
         service = BotService(conn)
@@ -148,7 +163,7 @@ async def train_bot(
             job_id = await service.train(
                 bot_id=bot_id,
                 target=body.target,
-                user_id=uuid.UUID(x_user_id),
+                user_id=owner_id,
             )
         except ValueError as e:
             code = 409 if str(e) in ("already_training", "job_already_running") else 400
@@ -168,17 +183,14 @@ async def inference(
     async with get_pool().acquire() as conn:
         service = BotService(conn)
 
-        # Проверяем api_key
         bot = await service.get_bot_by_api_key(x_api_key)
         if bot is None or bot["id"] != bot_id:
             raise HTTPException(status_code=401, detail="invalid_api_key")
 
-        # Проверяем что production build готов
         build = await service.get_production_build(bot_id)
         if build is None:
             raise HTTPException(status_code=400, detail="model_not_ready")
 
-    # Проксируем запрос в model_router
     try:
         async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
             response = await client.post(
@@ -188,11 +200,12 @@ async def inference(
                     "job_id": str(build["job_id"]),
                     "text": body.text,
                 },
+                headers=_system_auth_headers(),
                 timeout=5.0,
             )
             response.raise_for_status()
             result = response.json()
-    except httpx.HTTPError as e:
+    except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="model_router_unavailable")
 
     return InferResponse(
@@ -206,12 +219,13 @@ async def inference(
 @router.post("/{bot_id}/playground/start")
 async def playground_start(
     bot_id: uuid.UUID,
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
 ):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
         build = await repo.get_build(bot_id, "test")
@@ -223,6 +237,7 @@ async def playground_start(
             response = await client.post(
                 "/start-test-instance",
                 json={"bot_id": str(bot_id), "job_id": str(build["job_id"])},
+                headers=_system_auth_headers(),
                 timeout=10.0,
             )
             response.raise_for_status()
@@ -235,12 +250,13 @@ async def playground_start(
 @router.post("/{bot_id}/playground/stop")
 async def playground_stop(
     bot_id: uuid.UUID,
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
 ):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
     try:
@@ -248,6 +264,7 @@ async def playground_stop(
             response = await client.post(
                 "/stop-test-instance",
                 json={"bot_id": str(bot_id)},
+                headers=_system_auth_headers(),
                 timeout=5.0,
             )
             response.raise_for_status()
@@ -261,12 +278,13 @@ async def playground_stop(
 async def playground_infer(
     bot_id: uuid.UUID,
     body: InferRequest,
-    x_user_id: Annotated[str, Header()],
+    token: Annotated[dict, Depends(require_roles("user"))],
 ):
+    owner_id = uuid.UUID(token["sub"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None or bot["user_id"] != uuid.UUID(x_user_id):
+        if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
         build = await repo.get_build(bot_id, "test")
@@ -282,6 +300,7 @@ async def playground_infer(
                     "job_id": str(build["job_id"]),
                     "text": body.text,
                 },
+                headers=_system_auth_headers(),
                 timeout=5.0,
             )
             response.raise_for_status()

@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     ycs_key_id: str
     ycs_key_secret: str
     ycs_endpoint: str = "https://storage.yandexcloud.net"
+    jwt_secret: str
+    system_token: str
 
     class Config:
         env_file = ".env"

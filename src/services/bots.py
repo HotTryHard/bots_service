@@ -19,7 +19,7 @@ class BotService:
 
     async def create_bot(
         self,
-        user_id: uuid.UUID,
+        owner_id: uuid.UUID,
         name: str,
         model_type: str,
         production_dataset: bytes | None,
@@ -27,7 +27,7 @@ class BotService:
     ) -> asyncpg.Record:
         async with self.conn.transaction():
             bot = await self.repo.insert_bot(
-                user_id=user_id,
+                owner_id=owner_id,
                 name=name,
                 model_type=model_type,
             )

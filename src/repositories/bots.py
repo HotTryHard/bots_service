@@ -11,17 +11,17 @@ class BotRepository:
 
     async def insert_bot(
         self,
-        user_id: uuid.UUID,
+        owner_id: uuid.UUID,
         name: str,
         model_type: str,
     ) -> asyncpg.Record:
         return await self.conn.fetchrow(
             """
-            INSERT INTO bots.bots (user_id, name, model_type)
+            INSERT INTO bots.bots (owner_id, name, model_type)
             VALUES ($1, $2, $3)
-            RETURNING id, user_id, name, model_type, api_key, created_at, updated_at
+            RETURNING id, owner_id, name, model_type, api_key, created_at, updated_at
             """,
-            user_id,
+            owner_id,
             name,
             model_type,
         )
@@ -29,7 +29,7 @@ class BotRepository:
     async def get_bot(self, bot_id: uuid.UUID) -> asyncpg.Record | None:
         return await self.conn.fetchrow(
             """
-            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
             FROM bots.bots
             WHERE id = $1
             """,
@@ -39,7 +39,7 @@ class BotRepository:
     async def get_bot_by_api_key(self, api_key: uuid.UUID) -> asyncpg.Record | None:
         return await self.conn.fetchrow(
             """
-            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
             FROM bots.bots
             WHERE api_key = $1
             """,
@@ -49,9 +49,9 @@ class BotRepository:
     async def get_bots_by_user(self, user_id: uuid.UUID) -> list[asyncpg.Record]:
         return await self.conn.fetch(
             """
-            SELECT id, user_id, name, model_type, api_key, created_at, updated_at
+            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
             FROM bots.bots
-            WHERE user_id = $1
+            WHERE owner_id = $1
             ORDER BY created_at DESC
             """,
             user_id,
@@ -68,7 +68,7 @@ class BotRepository:
             UPDATE bots.bots
             SET name = $2, model_type = $3, updated_at = now()
             WHERE id = $1
-            RETURNING id, user_id, name, model_type, api_key, created_at, updated_at
+            RETURNING id, owner_id, name, model_type, api_key, created_at, updated_at
             """,
             bot_id,
             name,

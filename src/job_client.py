@@ -6,7 +6,11 @@ _client: httpx.AsyncClient | None = None
 
 async def create_client():
     global _client
-    _client = httpx.AsyncClient(base_url=settings.job_service_url, timeout=10.0)
+    _client = httpx.AsyncClient(
+        base_url=settings.job_service_url,
+        headers={"Authorization": f"Bearer {settings.system_token}"},
+        timeout=10.0,
+    )
 
 
 async def close_client():
