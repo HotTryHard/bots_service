@@ -14,7 +14,7 @@ from src.dtos.bots import (
     InferRequest, InferResponse,
 )
 
-router = APIRouter(prefix="/bots")
+router = APIRouter()
 
 
 def _format_bot(bot, builds) -> dict:
@@ -36,7 +36,7 @@ def _system_auth_headers() -> dict:
 
 # ── CRUD ─────────────────────────────────────────────────────────
 
-@router.post("", response_model=BotResponse, status_code=201)
+@router.post("/", response_model=BotResponse, status_code=201)
 async def create_bot(
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
@@ -44,7 +44,7 @@ async def create_bot(
     production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
 
@@ -63,9 +63,9 @@ async def create_bot(
     return _format_bot(bot, builds)
 
 
-@router.get("", response_model=list[BotResponse])
+@router.get("/", response_model=list[BotResponse])
 async def get_bots(token: Annotated[dict, Depends(require_roles("user"))]):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         service = BotService(conn)
         repo = BotRepository(conn)
@@ -82,7 +82,7 @@ async def get_bot(
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
@@ -101,7 +101,7 @@ async def update_bot(
     production_dataset: UploadFile | None = File(default=None),
     test_dataset: UploadFile | None = File(default=None),
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     prod_bytes = await production_dataset.read() if production_dataset else None
     test_bytes = await test_dataset.read() if test_dataset else None
 
@@ -129,7 +129,7 @@ async def delete_bot(
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
@@ -151,7 +151,7 @@ async def train_bot(
     if body.target not in ("production", "test"):
         raise HTTPException(status_code=400, detail="target must be production or test")
 
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
@@ -221,7 +221,7 @@ async def playground_start(
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
@@ -252,7 +252,7 @@ async def playground_stop(
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
@@ -280,7 +280,7 @@ async def playground_infer(
     body: InferRequest,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
-    owner_id = uuid.UUID(token["sub"])
+    owner_id = uuid.UUID(token["user_id"])
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
