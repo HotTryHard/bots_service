@@ -7,6 +7,7 @@
 - **Python 3.11** / **FastAPI** / **uvicorn** — порт `8002`
 - **PostgreSQL 16** (схема `bots`) — asyncpg без ORM
 - **RabbitMQ** — aio-pika (слушает `queue.jobComplete`)
+- **Redis** — Pub/Sub для публикации `set_next` после создания deploy-джобы
 - **Yandex Cloud Storage** — хранение датасетов (boto3)
 - **JobService** — HTTP-клиент для создания и опроса задач обучения
 
@@ -23,6 +24,7 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 |---|---|---|
 | `BOTS_DATABASE_URL` | PostgreSQL DSN | `postgresql://user:pass@postgres/db` |
 | `RABBITMQ_URL` | AMQP URL | `amqp://user:pass@rabbitmq/` |
+| `REDIS_URL` | Redis URL | `redis://redis:6379/0` |
 | `JOB_SERVICE_URL` | URL JobService | `http://job_service:8003` |
 | `MODEL_ROUTER_URL` | URL ModelRouter | `http://model_router:8006` |
 | `YCS_BUCKET` | Имя бакета в YCS | `my-bucket` |
@@ -43,6 +45,7 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 | `PUT` | `/bots/{bot_id}` | Обновить имя бота и запустить обучение с новым датасетом |
 | `DELETE` | `/bots/{bot_id}` | Удалить бота |
 | `POST` | `/bots/{bot_id}/deploy-to-production` | Продвинуть обученную test-модель в production |
+| `POST` | `/bots/{bot_id}/rotate-api-key` | Сгенерировать новый API ключ (возвращает plaintext один раз) |
 
 **`POST /bots` — поля формы:**
 
@@ -51,6 +54,7 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 | `name` | string | да | Название бота |
 | `model_type` | string | да | `fasttext` или `bert` |
 | `test_dataset` | file | **да** | Датасет для обучения |
+| `test_settings` | string | нет | JSON-строка с параметрами обучения (валидируется под `model_type`) |
 
 Ответ `202`:
 ```json
@@ -88,19 +92,40 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 
 ```http
 POST /bots/{bot_id}/inference
-X-Api-Key: <api_key>
+X-Api-Key: <plaintext_key>
 Content-Type: application/json
 
 {"text": "как оформить возврат"}
 ```
 
+API ключ хранится в БД как SHA-256 хэш. Plaintext ключ возвращается **только один раз** при вызове `POST /bots/{bot_id}/rotate-api-key`. В ответе `GET /bots` присутствует `has_api_key: bool` и `api_key_hint` (первые 8 символов).
+
+### API ключ
+
+| Метод | Путь | Описание |
+|---|---|---|
+| `POST` | `/bots/{bot_id}/rotate-api-key` | Сгенерировать новый API ключ |
+
+Ответ:
+```json
+{"api_key": "a1b2c3d4e5f6..."}
+```
+
+При создании бота (`POST /bots`) ключ **не генерируется** — `has_api_key: false`. Первый ключ нужно выпустить явно через этот эндпоинт. Каждый вызов аннулирует предыдущий ключ.
+
 ### Playground (тестовая модель)
 
 | Метод | Путь | Описание |
 |---|---|---|
-| `POST` | `/bots/{bot_id}/playground/start` | Поднять тестовый инстанс модели |
+| `GET` | `/bots/{bot_id}/test-instance/status` | Статус тестового инстанса; триггерит deploy-джобу если не загружена |
 | `POST` | `/bots/{bot_id}/playground/stop` | Остановить тестовый инстанс |
 | `POST` | `/bots/{bot_id}/playground/infer` | Инференс на тестовой модели |
+
+`GET /bots/{bot_id}/test-instance/status` — основной эндпоинт для открытия playground:
+- Если тест-билд не обучен (`version_id IS NULL`) → `400 test_model_not_ready`
+- Если модель загружена → `{"status": "ready"}`
+- Если не загружена → создаёт deploy-джобу → `{"status": "loading", "job_id": "..."}`
+- Если deploy-джоба уже идёт (409) → `{"status": "loading"}` (без `job_id`)
 
 > Если билд ещё не обучен (`version_id` не задан), возвращает `400 test_model_not_ready`.
 
@@ -118,7 +143,7 @@ Content-Type: application/json
 - Запрашивает данные джобы из JobService (`GET /jobs/{job_id}`)
 - Если `reason == "success"` и `flow == "create"` — создаёт бота с обоими билдами в одной транзакции
 - Если `reason == "success"` и `flow == "update"` — обновляет тест-билд, удаляет старый датасет из YCS
-- При успехе создаёт deploy-джобу (`job_type="deploy"`, `is_test=true`) через JobService — тест-модель деплоится по стандартному job-флоу
+- При успехе создаёт deploy-джобу (`job_type="deploy"`, `is_test=true`) через JobService — тест-модель деплоится по стандартному job-флоу; после создания публикует `{"type": "set_next", "next_job_id": "<deploy_job_id>"}` в Redis канал `job:{train_job_id}`, чтобы SSE-клиент мог переключиться на новый поток
 - Если `reason == "success"` и `flow == "deploy"` и `is_test=false` — обновляет production билд в БД
 - Если `reason != "success"` и `flow in ("create", "update")` — удаляет новый датасет из YCS (билд не изменился)
 
@@ -128,11 +153,12 @@ Content-Type: application/json
 -- Схема: bots
 
 bots
-  id         UUID PRIMARY KEY
-  owner_id   UUID
-  name       VARCHAR
-  model_type VARCHAR   -- fasttext | bert
-  api_key    UUID      -- для инференса production модели
+  id            UUID PRIMARY KEY
+  owner_id      UUID
+  name          VARCHAR
+  model_type    VARCHAR       -- fasttext | bert
+  api_key_hash  VARCHAR(64)   -- SHA-256 хэш API ключа; NULL пока ключ не выпущен
+  api_key_hint  VARCHAR(8)    -- первые 8 символов plaintext ключа для отображения
 
 bot_builds
   id           UUID PRIMARY KEY
@@ -169,7 +195,8 @@ POST /bots (name, model_type, test_dataset REQUIRED)
 
 queue.jobComplete (reason=success, flow=create)
     ├── insert bots + insert bot_builds(production) + insert bot_builds(test) — одна транзакция
-    └── create_job(job_type="deploy", is_test=true, version_id=job_id)
+    ├── create_job(job_type="deploy", is_test=true, version_id=job_id)
+    └── redis.publish("job:{train_job_id}", {type:"set_next", next_job_id:deploy_job_id})
 
 queue.jobComplete (reason=failed/cancel)
     └── delete dataset_path from YCS   ← бот так и не появится в БД
@@ -188,7 +215,8 @@ PUT /bots/{id} (name, test_dataset REQUIRED, test_settings?)
 queue.jobComplete (reason=success, flow=update)
     ├── delete old_dataset_path from YCS
     ├── update bot_builds(test): dataset_path, version_id, settings
-    └── create_job(job_type="deploy", is_test=true, version_id=job_id)
+    ├── create_job(job_type="deploy", is_test=true, version_id=job_id)
+    └── redis.publish("job:{train_job_id}", {type:"set_next", next_job_id:deploy_job_id})
 
 queue.jobComplete (reason=failed/cancel)
     └── delete new dataset_path from YCS   ← билд не изменился
@@ -212,7 +240,7 @@ queue.jobComplete (reason=failed/cancel, flow=deploy)
 
 ## Флоу инференса
 
-**Production:** `POST /bots/{id}/inference` → проверяет `api_key` → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer {version_id}` → возвращает результат.
+**Production:** `POST /bots/{id}/inference` → ищет бота по `bot_id`, вычисляет `sha256(X-Api-Key)`, сравнивает с `api_key_hash` в БД → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer {version_id}` → возвращает результат.
 
 **Test (playground):** `POST /bots/{id}/playground/infer` → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer-test {is_test: true, version_id}`.
 
@@ -225,7 +253,8 @@ bots_service/
 │   ├── 0001_initial.sql          # DDL схемы bots
 │   ├── 0002_rename_user_id_to_owner_id.sql
 │   ├── 0003_rename_job_id_settings.sql  # job_id→version_id, добавить settings JSONB
-│   └── 0004_drop_build_status.sql       # DROP COLUMN status
+│   ├── 0004_drop_build_status.sql       # DROP COLUMN status
+│   └── 0005_hashed_api_key.sql          # DROP api_key, ADD api_key_hash + api_key_hint
 └── src/
     ├── config.py                 # Settings
     ├── database.py               # asyncpg pool (с JSONB-кодеком)
@@ -233,8 +262,10 @@ bots_service/
     ├── storage.py                # YCS: upload/delete датасетов
     ├── job_client.py             # HTTP-клиент к JobService
     ├── rabbitmq.py               # RabbitMQ: init_rabbitmq()
+    ├── redis.py                  # Redis: init/close/get_redis()
     ├── controllers/bots.py       # APIRouter /bots/*
-    ├── dtos/bots.py              # Pydantic модели
+    ├── dtos/bots.py              # Pydantic модели (BotResponse, TestInstanceStatusResponse, …)
+    ├── dtos/settings.py          # FasttextSettings, BertSettings, parse_settings()
     ├── repositories/bots.py      # SQL-запросы
     ├── services/bots.py          # бизнес-логика
     └── workers/
