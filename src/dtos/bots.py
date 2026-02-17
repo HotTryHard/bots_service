@@ -17,7 +17,8 @@ class BotResponse(BaseModel):
     owner_id: uuid.UUID
     name: str
     model_type: str
-    api_key: uuid.UUID
+    has_api_key: bool
+    api_key_hint: str | None
     created_at: datetime
     updated_at: datetime
     builds: list[BotBuildResponse] = []
@@ -35,3 +36,8 @@ class InferRequest(BaseModel):
 class InferResponse(BaseModel):
     intent: str
     confidence: float
+
+
+class TestInstanceStatusResponse(BaseModel):
+    status: str          # "ready" | "loading"
+    job_id: str | None = None

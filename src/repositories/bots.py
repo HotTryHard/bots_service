@@ -12,27 +12,19 @@ class BotRepository:
     async def get_bot(self, bot_id: uuid.UUID) -> asyncpg.Record | None:
         return await self.conn.fetchrow(
             """
-            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
+            SELECT id, owner_id, name, model_type, api_key_hash, api_key_hint,
+                   created_at, updated_at
             FROM bots.bots
             WHERE id = $1
             """,
             bot_id,
         )
 
-    async def get_bot_by_api_key(self, api_key: uuid.UUID) -> asyncpg.Record | None:
-        return await self.conn.fetchrow(
-            """
-            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
-            FROM bots.bots
-            WHERE api_key = $1
-            """,
-            api_key,
-        )
-
     async def get_bots_by_user(self, user_id: uuid.UUID) -> list[asyncpg.Record]:
         return await self.conn.fetch(
             """
-            SELECT id, owner_id, name, model_type, api_key, created_at, updated_at
+            SELECT id, owner_id, name, model_type, api_key_hash, api_key_hint,
+                   created_at, updated_at
             FROM bots.bots
             WHERE owner_id = $1
             ORDER BY created_at DESC
@@ -50,11 +42,36 @@ class BotRepository:
             UPDATE bots.bots
             SET name = $2, updated_at = now()
             WHERE id = $1
-            RETURNING id, owner_id, name, model_type, api_key, created_at, updated_at
+            RETURNING id, owner_id, name, model_type, api_key_hash, api_key_hint,
+                      created_at, updated_at
             """,
             bot_id,
             name,
         )
+
+    async def update_api_key(
+        self,
+        bot_id: uuid.UUID,
+        key_hash: str,
+        key_hint: str,
+    ) -> None:
+        await self.conn.execute(
+            """
+            UPDATE bots.bots
+            SET api_key_hash = $2, api_key_hint = $3, updated_at = now()
+            WHERE id = $1
+            """,
+            bot_id,
+            key_hash,
+            key_hint,
+        )
+
+    async def get_bot_api_key_hash(self, bot_id: uuid.UUID) -> str | None:
+        row = await self.conn.fetchrow(
+            "SELECT api_key_hash FROM bots.bots WHERE id = $1",
+            bot_id,
+        )
+        return row["api_key_hash"] if row else None
 
     async def delete_bot(self, bot_id: uuid.UUID):
         await self.conn.execute(
