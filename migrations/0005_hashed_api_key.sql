@@ -1,0 +1,5 @@
+ALTER TABLE bots.bots
+    DROP COLUMN IF EXISTS api_key;
+ALTER TABLE bots.bots
+    ADD COLUMN IF NOT EXISTS api_key_hash VARCHAR(64) NULL,
+    ADD COLUMN IF NOT EXISTS api_key_hint VARCHAR(8) NULL;
