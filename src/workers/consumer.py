@@ -12,6 +12,7 @@ from src.config import settings
 from src.database import get_pool
 from src.repositories.bots import BotRepository
 from src import storage, job_client
+from src.redis import get_redis
 
 
 async def _handle_job_complete(message: aio_pika.IncomingMessage) -> None:
@@ -63,7 +64,7 @@ async def _handle_job_complete(message: aio_pika.IncomingMessage) -> None:
                             version_id=version_id,
                         )
 
-                    await job_client.create_job(
+                    deploy_result = await job_client.create_job(
                         entity_id=str(bot_id),
                         job_type="deploy",
                         user_id=owner_id_str,
@@ -78,6 +79,10 @@ async def _handle_job_complete(message: aio_pika.IncomingMessage) -> None:
                             "settings": jd["settings"] or {},
                             "owner_id": owner_id_str,
                         },
+                    )
+                    await get_redis().publish(
+                        f"job:{job_id_str}",
+                        json.dumps({"type": "set_next", "next_job_id": deploy_result["job_id"]}),
                     )
                     print(f"BotService consumer: job {job_id_str} success, flow={flow}")
                 else:

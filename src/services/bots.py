@@ -1,5 +1,6 @@
 import uuid
 import json
+import hashlib
 from decimal import Decimal
 import asyncpg
 from src.repositories.bots import BotRepository
@@ -22,6 +23,7 @@ class BotService:
         name: str,
         model_type: str,
         test_dataset: bytes,
+        settings: dict,
     ) -> dict:
         bot_id = uuid.uuid4()
         upload_id = uuid.uuid4()
@@ -42,9 +44,10 @@ class BotService:
                 "model_type": model_type,
                 "target": "test",
                 "dataset_path": dataset_path,
-                "settings": {},
+                "settings": settings,
                 "old_dataset_path": None,
             },
+            is_chain=True,
         )
 
         return {"job_id": result["job_id"], "bot_id": str(bot_id)}
@@ -104,6 +107,7 @@ class BotService:
                 "settings": effective_settings,
                 "old_dataset_path": old_dataset_path,
             },
+            is_chain=True,
         )
 
         return {"job_id": result["job_id"]}
@@ -119,14 +123,16 @@ class BotService:
 
         await self.repo.delete_bot(bot_id)
 
-    # ── Инференс ──────────────────────────────────────────────────
+    # ── API key ────────────────────────────────────────────────────
 
-    async def get_bot_by_api_key(self, api_key: str) -> asyncpg.Record | None:
-        try:
-            api_key_uuid = uuid.UUID(api_key)
-        except ValueError:
-            return None
-        return await self.repo.get_bot_by_api_key(api_key_uuid)
+    async def rotate_api_key(self, bot_id: uuid.UUID) -> str:
+        key = uuid.uuid4().hex           # 32-char hex string
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        key_hint = key[:8]
+        await self.repo.update_api_key(bot_id, key_hash, key_hint)
+        return key
+
+    # ── Инференс ──────────────────────────────────────────────────
 
     async def get_production_build(
         self, bot_id: uuid.UUID

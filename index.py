@@ -6,6 +6,7 @@ from src.database import create_pool, close_pool
 from src.migrate import run_migrations
 from src.job_client import create_client, close_client
 from src.rabbitmq import init_rabbitmq
+from src.redis import init_redis, close_redis
 from src.workers.consumer import start_consumer
 from src.controllers.bots import router
 
@@ -15,10 +16,12 @@ async def lifespan(app: FastAPI):
     await create_pool()
     await run_migrations()
     await create_client()
+    await init_redis()
     await init_rabbitmq()
     consumer_task = asyncio.create_task(start_consumer())
     yield
     consumer_task.cancel()
+    await close_redis()
     await close_client()
     await close_pool()
 

@@ -35,15 +35,17 @@ async def create_job(
     user_id: str,
     amount: float,
     data: dict,
+    is_chain: bool = False,
 ) -> dict:
     response = await get_client().post(
-        "/jobs",
+        "/",
         json={
             "entity_id": entity_id,
             "job_type": job_type,
             "user_id": user_id,
             "amount": amount,
             "data": data,
+            "is_chain": is_chain,
         },
     )
     response.raise_for_status()
