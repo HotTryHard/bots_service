@@ -140,7 +140,7 @@ API ключ хранится в БД как SHA-256 хэш. Plaintext ключ 
 | `queue.jobComplete` | Результат завершённого обучения |
 
 При получении `jobComplete`:
-- Запрашивает данные джобы из JobService (`GET /jobs/{job_id}`)
+- Запрашивает данные джобы из JobService (`GET /{job_id}`)
 - Если `reason == "success"` и `flow == "create"` — создаёт бота с обоими билдами в одной транзакции
 - Если `reason == "success"` и `flow == "update"` — обновляет тест-билд, удаляет старый датасет из YCS
 - При успехе создаёт deploy-джобу (`job_type="deploy"`, `is_test=true`) через JobService — тест-модель деплоится по стандартному job-флоу; после создания публикует `{"type": "set_next", "next_job_id": "<deploy_job_id>"}` в Redis канал `job:{train_job_id}`, чтобы SSE-клиент мог переключиться на новый поток

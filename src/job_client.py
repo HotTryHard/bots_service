@@ -24,7 +24,7 @@ def get_client() -> httpx.AsyncClient:
 
 
 async def get_job(job_id: str) -> dict:
-    response = await get_client().get(f"/jobs/{job_id}")
+    response = await get_client().get(f"/{job_id}")
     response.raise_for_status()
     return response.json()
 

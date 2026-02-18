@@ -394,10 +394,12 @@ async def playground_infer(
     try:
         async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
             response = await client.post(
-                "/infer-test",
+                "/infer",
                 json={
                     "bot_id": str(bot_id),
                     "version_id": str(build["version_id"]),
+                    "model_type": bot["model_type"],
+                    "is_test": True,
                     "text": body.text,
                 },
                 headers=_system_auth_headers(),
