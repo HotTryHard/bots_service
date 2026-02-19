@@ -2,8 +2,10 @@ import uuid
 import json
 import hashlib
 import httpx
+import jwt as pyjwt
 from typing import Annotated
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header, Request
+from fastapi.responses import JSONResponse
 
 from src.auth import require_roles
 from src.config import settings
@@ -15,7 +17,7 @@ from src.dtos.bots import (
     BotResponse, BotBuildResponse,
     TrainStartedResponse,
     InferRequest, InferResponse,
-    TestInstanceStatusResponse,
+    DeployStartedResponse,
 )
 from src.dtos.settings import parse_settings
 
@@ -237,180 +239,104 @@ async def rotate_api_key(
     return {"api_key": plaintext_key}
 
 
-# ── Инференс (публичный, по api_key) ─────────────────────────────
+# ── Инференс (unified: x-api-key для production, JWT для test) ───
 
-@router.post("/{bot_id}/inference", response_model=InferResponse)
+@router.post("/{bot_id}/inference")
 async def inference(
     bot_id: uuid.UUID,
     body: InferRequest,
-    x_api_key: Annotated[str, Header()],
+    x_api_key: Annotated[str | None, Header()] = None,
+    authorization: Annotated[str | None, Header()] = None,
 ):
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
-        if bot is None:
-            raise HTTPException(status_code=401, detail="invalid_api_key")
 
-        stored_hash = bot["api_key_hash"]
-        provided_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
-        if stored_hash is None or stored_hash != provided_hash:
-            raise HTTPException(status_code=401, detail="invalid_api_key")
+        if body.is_test:
+            # JWT auth — owner only
+            if not authorization or not authorization.startswith("Bearer "):
+                raise HTTPException(status_code=401, detail="unauthorized")
+            token_str = authorization[len("Bearer "):]
+            try:
+                payload = pyjwt.decode(token_str, settings.jwt_secret, algorithms=["HS256"])
+            except pyjwt.PyJWTError:
+                raise HTTPException(status_code=401, detail="unauthorized")
+            user_id = uuid.UUID(payload["user_id"])
+            if bot is None or bot["owner_id"] != user_id:
+                raise HTTPException(status_code=404, detail="bot_not_found")
 
-        service = BotService(conn)
-        build = await service.get_production_build(bot_id)
-        if build is None:
-            raise HTTPException(status_code=400, detail="model_not_ready")
+            build = await repo.get_build(bot_id, "test")
+            if build is None or build["version_id"] is None:
+                raise HTTPException(status_code=400, detail="test_model_not_ready")
+        else:
+            # API key auth
+            if bot is None:
+                raise HTTPException(status_code=401, detail="invalid_api_key")
+            if x_api_key is None:
+                raise HTTPException(status_code=401, detail="invalid_api_key")
+            stored_hash = bot["api_key_hash"]
+            provided_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
+            if stored_hash is None or stored_hash != provided_hash:
+                raise HTTPException(status_code=401, detail="invalid_api_key")
+
+            service = BotService(conn)
+            build = await service.get_production_build(bot_id)
+            if build is None:
+                raise HTTPException(status_code=400, detail="model_not_ready")
+            user_id = bot["owner_id"]
 
     try:
         async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
             response = await client.post(
                 "/infer",
                 json={
-                    "bot_id": str(bot_id),
-                    "version_id": str(build["version_id"]),
-                    "text": body.text,
-                },
-                headers=_system_auth_headers(),
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            result = response.json()
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="model_router_unavailable")
-
-    return InferResponse(
-        intent=result["intent"],
-        confidence=result["confidence"],
-    )
-
-
-# ── Test instance status ──────────────────────────────────────────
-
-@router.get("/{bot_id}/test-instance/status", response_model=TestInstanceStatusResponse)
-async def test_instance_status(
-    bot_id: uuid.UUID,
-    token: Annotated[dict, Depends(require_roles("user"))],
-):
-    owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
-        repo = BotRepository(conn)
-        bot = await repo.get_bot(bot_id)
-        if bot is None or bot["owner_id"] != owner_id:
-            raise HTTPException(status_code=404, detail="bot_not_found")
-
-        build = await repo.get_build(bot_id, "test")
-        if build is None or build["version_id"] is None:
-            raise HTTPException(status_code=400, detail="test_model_not_ready")
-
-        settings_val = build["settings"] or {}
-        if isinstance(settings_val, str):
-            settings_val = json.loads(settings_val)
-
-    try:
-        async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
-            response = await client.get(
-                f"/test-instance/{bot_id}/loaded",
-                headers=_system_auth_headers(),
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            loaded = response.json()["loaded"]
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="model_router_unavailable")
-
-    if loaded:
-        return TestInstanceStatusResponse(status="ready")
-
-    owner_id_str = str(owner_id)
-    try:
-        result = await job_client.create_job(
-            entity_id=str(bot_id),
-            job_type="deploy",
-            user_id=owner_id_str,
-            amount=0.0,
-            data={
-                "flow": "deploy",
-                "model_id": str(bot_id),
-                "model_type": bot["model_type"],
-                "is_test": True,
-                "version_id": str(build["version_id"]),
-                "dataset_path": build["dataset_path"],
-                "settings": settings_val,
-                "owner_id": owner_id_str,
-            },
-        )
-        return TestInstanceStatusResponse(status="loading", job_id=result["job_id"])
-    except Exception:
-        # 409: active deploy job already exists
-        return TestInstanceStatusResponse(status="loading")
-
-
-# ── Playground ───────────────────────────────────────────────────
-
-@router.post("/{bot_id}/playground/stop")
-async def playground_stop(
-    bot_id: uuid.UUID,
-    token: Annotated[dict, Depends(require_roles("user"))],
-):
-    owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
-        repo = BotRepository(conn)
-        bot = await repo.get_bot(bot_id)
-        if bot is None or bot["owner_id"] != owner_id:
-            raise HTTPException(status_code=404, detail="bot_not_found")
-
-    try:
-        async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
-            response = await client.post(
-                "/stop-test-instance",
-                json={"bot_id": str(bot_id)},
-                headers=_system_auth_headers(),
-                timeout=5.0,
-            )
-            response.raise_for_status()
-    except httpx.HTTPError:
-        raise HTTPException(status_code=502, detail="model_router_unavailable")
-
-    return {"success": True}
-
-
-@router.post("/{bot_id}/playground/infer", response_model=InferResponse)
-async def playground_infer(
-    bot_id: uuid.UUID,
-    body: InferRequest,
-    token: Annotated[dict, Depends(require_roles("user"))],
-):
-    owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
-        repo = BotRepository(conn)
-        bot = await repo.get_bot(bot_id)
-        if bot is None or bot["owner_id"] != owner_id:
-            raise HTTPException(status_code=404, detail="bot_not_found")
-
-        build = await repo.get_build(bot_id, "test")
-        if build is None or build["version_id"] is None:
-            raise HTTPException(status_code=400, detail="test_model_not_ready")
-
-    try:
-        async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
-            response = await client.post(
-                "/infer",
-                json={
-                    "bot_id": str(bot_id),
+                    "model_id": str(bot_id),
                     "version_id": str(build["version_id"]),
                     "model_type": bot["model_type"],
-                    "is_test": True,
+                    "is_test": body.is_test,
                     "text": body.text,
                 },
                 headers=_system_auth_headers(),
                 timeout=5.0,
             )
-            response.raise_for_status()
-            result = response.json()
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="model_router_unavailable")
 
-    return InferResponse(
-        intent=result["intent"],
-        confidence=result["confidence"],
-    )
+    if response.status_code == 503 and body.is_test:
+        detail = response.json().get("detail")
+        if detail == "test_model_not_deployed":
+            settings_val = build["settings"] or {}
+            if isinstance(settings_val, str):
+                settings_val = json.loads(settings_val)
+            owner_id_str = str(user_id)
+            try:
+                result = await job_client.create_job(
+                    entity_id=str(bot_id),
+                    job_type="deploy",
+                    user_id=owner_id_str,
+                    amount=0.0,
+                    data={
+                        "flow": "deploy",
+                        "model_id": str(bot_id),
+                        "model_type": bot["model_type"],
+                        "is_test": True,
+                        "version_id": str(build["version_id"]),
+                        "dataset_path": build["dataset_path"],
+                        "settings": settings_val,
+                        "owner_id": owner_id_str,
+                    },
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={"status": "loading", "job_id": result["job_id"]},
+                )
+            except Exception:
+                # 409: deploy job already running
+                return JSONResponse(status_code=202, content={"status": "loading"})
+
+    if response.status_code >= 500:
+        raise HTTPException(status_code=502, detail="model_router_unavailable")
+
+    response.raise_for_status()
+    result = response.json()
+    return InferResponse(intent=result["intent"], confidence=result["confidence"])

@@ -31,6 +31,7 @@ class TrainStartedResponse(BaseModel):
 
 class InferRequest(BaseModel):
     text: str
+    is_test: bool = False
 
 
 class InferResponse(BaseModel):
@@ -38,6 +39,6 @@ class InferResponse(BaseModel):
     confidence: float
 
 
-class TestInstanceStatusResponse(BaseModel):
-    status: str          # "ready" | "loading"
+class DeployStartedResponse(BaseModel):
+    status: str          # "loading"
     job_id: str | None = None

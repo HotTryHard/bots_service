@@ -1,6 +1,6 @@
 # BotService
 
-Центральный сервис управления ботами. Принимает все пользовательские запросы связанные с ботами: создание, редактирование, инференс через API и playground.
+Центральный сервис управления ботами. Принимает все пользовательские запросы связанные с ботами: создание, редактирование, инференс через API и playground. Production и test инференс объединены в одном эндпоинте с двойной аутентификацией.
 
 ## Технологии
 
@@ -84,11 +84,13 @@ uvicorn index:app --host 0.0.0.0 --port 8002
 {"wordNGrams": 3}
 ```
 
-### Инференс (production)
+### Инференс (unified)
 
 | Метод | Путь | Описание |
 |---|---|---|
-| `POST` | `/bots/{bot_id}/inference` | Классификация по `X-Api-Key` |
+| `POST` | `/bots/{bot_id}/inference` | Классификация — production (`X-Api-Key`) или test (JWT + `is_test: true`) |
+
+**Production-режим** (`is_test: false`, по умолчанию):
 
 ```http
 POST /bots/{bot_id}/inference
@@ -98,7 +100,29 @@ Content-Type: application/json
 {"text": "как оформить возврат"}
 ```
 
+Ответ `200`:
+```json
+{"intent": "refund", "confidence": 0.92}
+```
+
 API ключ хранится в БД как SHA-256 хэш. Plaintext ключ возвращается **только один раз** при вызове `POST /bots/{bot_id}/rotate-api-key`. В ответе `GET /bots` присутствует `has_api_key: bool` и `api_key_hint` (первые 8 символов).
+
+**Test-режим** (`is_test: true`, playground):
+
+```http
+POST /bots/{bot_id}/inference
+Authorization: Bearer <JWT>
+Content-Type: application/json
+
+{"text": "как оформить возврат", "is_test": true}
+```
+
+Требует JWT владельца бота. Использует test-билд (`target = "test"`).
+
+- Модель загружена → `200 {"intent": "...", "confidence": ...}`
+- Модель не задеплоена → создаёт deploy-джобу → `202 {"status": "loading", "job_id": "..."}`
+- Deploy-джоба уже идёт (409) → `202 {"status": "loading"}`
+- Прочие ошибки model_router → `502 model_router_unavailable`
 
 ### API ключ
 
@@ -112,22 +136,6 @@ API ключ хранится в БД как SHA-256 хэш. Plaintext ключ 
 ```
 
 При создании бота (`POST /bots`) ключ **не генерируется** — `has_api_key: false`. Первый ключ нужно выпустить явно через этот эндпоинт. Каждый вызов аннулирует предыдущий ключ.
-
-### Playground (тестовая модель)
-
-| Метод | Путь | Описание |
-|---|---|---|
-| `GET` | `/bots/{bot_id}/test-instance/status` | Статус тестового инстанса; триггерит deploy-джобу если не загружена |
-| `POST` | `/bots/{bot_id}/playground/stop` | Остановить тестовый инстанс |
-| `POST` | `/bots/{bot_id}/playground/infer` | Инференс на тестовой модели |
-
-`GET /bots/{bot_id}/test-instance/status` — основной эндпоинт для открытия playground:
-- Если тест-билд не обучен (`version_id IS NULL`) → `400 test_model_not_ready`
-- Если модель загружена → `{"status": "ready"}`
-- Если не загружена → создаёт deploy-джобу → `{"status": "loading", "job_id": "..."}`
-- Если deploy-джоба уже идёт (409) → `{"status": "loading"}` (без `job_id`)
-
-> Если билд ещё не обучен (`version_id` не задан), возвращает `400 test_model_not_ready`.
 
 | `GET` | `/health` | Health check |
 
@@ -240,9 +248,15 @@ queue.jobComplete (reason=failed/cancel, flow=deploy)
 
 ## Флоу инференса
 
-**Production:** `POST /bots/{id}/inference` → ищет бота по `bot_id`, вычисляет `sha256(X-Api-Key)`, сравнивает с `api_key_hash` в БД → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer {version_id}` → возвращает результат.
+Оба режима используют один эндпоинт `POST /bots/{id}/inference`.
 
-**Test (playground):** `POST /bots/{id}/playground/infer` → проверяет `version_id IS NOT NULL` → вызывает `ModelRouter POST /infer-test {is_test: true, version_id}`.
+**Production** (`is_test: false`): проверяет `sha256(X-Api-Key)` по `api_key_hash` в БД → берёт production-билд → вызывает `ModelRouter POST /infer {model_id, model_type, version_id, is_test: false, text}` → возвращает результат.
+
+**Test** (`is_test: true`): декодирует JWT из `Authorization: Bearer`, проверяет владельца → берёт test-билд → вызывает `ModelRouter POST /infer {model_id, model_type, version_id, is_test: true, text}`.
+- `200` → возвращает результат
+- `503 test_model_not_deployed` → создаёт deploy-джобу → возвращает `202 {status: loading, job_id}`
+- `503` (deploy-джоба 409) → `202 {status: loading}`
+- Прочие 5xx → `502 model_router_unavailable`
 
 ## Структура файлов
 
@@ -264,7 +278,7 @@ bots_service/
     ├── rabbitmq.py               # RabbitMQ: init_rabbitmq()
     ├── redis.py                  # Redis: init/close/get_redis()
     ├── controllers/bots.py       # APIRouter /bots/*
-    ├── dtos/bots.py              # Pydantic модели (BotResponse, TestInstanceStatusResponse, …)
+    ├── dtos/bots.py              # Pydantic модели (BotResponse, InferRequest, DeployStartedResponse, …)
     ├── dtos/settings.py          # FasttextSettings, BertSettings, parse_settings()
     ├── repositories/bots.py      # SQL-запросы
     ├── services/bots.py          # бизнес-логика
