@@ -1,3 +1,4 @@
+import json
 import uuid
 import asyncpg
 
@@ -187,3 +188,20 @@ class BotRepository:
             version_id,
             settings,
         )
+
+    # ── Outbox ────────────────────────────────────────────────────
+
+    async def insert_outbox(self, queue: str, payload: dict):
+        await self.conn.execute(
+            "INSERT INTO bots.outbox (queue, payload) VALUES ($1, $2::jsonb)",
+            queue,
+            json.dumps(payload),
+        )
+
+    async def get_pending_outbox(self):
+        return await self.conn.fetch(
+            "SELECT id, queue, payload FROM bots.outbox ORDER BY created_at"
+        )
+
+    async def delete_outbox(self, outbox_id: uuid.UUID):
+        await self.conn.execute("DELETE FROM bots.outbox WHERE id = $1", outbox_id)

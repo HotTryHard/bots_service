@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import uuid
 import json
 import hashlib
@@ -5,6 +7,8 @@ from decimal import Decimal
 import asyncpg
 from src.repositories.bots import BotRepository
 from src import storage, job_client
+
+logger = logging.getLogger(__name__)
 
 TRAIN_COST = Decimal("10.0")
 
@@ -122,11 +126,45 @@ class BotService:
         if bot is None:
             return
 
-        build = await self.repo.get_build(bot_id, "test")
-        if build and build["dataset_path"]:
-            storage.delete_object(build["dataset_path"])
+        builds = await self.repo.get_builds(bot_id)
 
-        await self.repo.delete_bot(bot_id)
+        # Отменяем все активные джобы бота
+        try:
+            active_jobs = await job_client.get_active_jobs(str(bot_id))
+            for job in active_jobs:
+                try:
+                    await job_client.cancel_job(str(job["job_id"]))
+                except Exception as e:
+                    logger.warning("delete_bot: failed to cancel job %s: %s", job["job_id"], e)
+        except Exception as e:
+            logger.warning("delete_bot: failed to fetch active jobs for bot %s: %s", bot_id, e)
+
+        # YCS cleanup: datasets + model files (best-effort)
+        for build in builds:
+            if build["dataset_path"]:
+                await asyncio.to_thread(storage.delete_object, build["dataset_path"])
+            if build["version_id"]:
+                await asyncio.to_thread(
+                    storage.delete_object, f"model_{build['version_id']}.bin"
+                )
+
+        # Всегда создаём outbox-запись: MessageWorker публикует с задержкой,
+        # к тому моменту модель может успеть обучиться (version_id станет не None).
+        all_builds = [
+            {
+                "is_test": build["target"] == "test",
+                "version_id": str(build["version_id"]) if build["version_id"] else None,
+            }
+            for build in builds
+        ]
+
+        async with self.repo.conn.transaction():
+            await self.repo.insert_outbox("queue.deleteModel", {
+                "model_id": str(bot_id),
+                "model_type": bot["model_type"],
+                "builds": all_builds,
+            })
+            await self.repo.delete_bot(bot_id)
 
     # ── API key ────────────────────────────────────────────────────
 

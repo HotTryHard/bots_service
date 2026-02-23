@@ -10,6 +10,7 @@ from src import billing_client
 from src.rabbitmq import init_rabbitmq
 from src.redis import init_redis, close_redis
 from src.workers.consumer import start_consumer
+from src.workers.message_worker import start_message_worker
 from src.controllers.bots import router
 
 
@@ -22,8 +23,10 @@ async def lifespan(app: FastAPI):
     await init_redis()
     await init_rabbitmq()
     consumer_task = asyncio.create_task(start_consumer())
+    message_worker_task = asyncio.create_task(start_message_worker())
     yield
     consumer_task.cancel()
+    message_worker_task.cancel()
     await close_redis()
     await close_client()
     await billing_client.close_client()

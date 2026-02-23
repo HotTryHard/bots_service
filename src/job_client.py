@@ -50,3 +50,15 @@ async def create_job(
     )
     response.raise_for_status()
     return response.json()
+
+
+async def get_active_jobs(entity_id: str) -> list[dict]:
+    response = await get_client().get("/", params={"active": True, "entity_id": entity_id})
+    response.raise_for_status()
+    return response.json()
+
+
+async def cancel_job(job_id: str) -> None:
+    response = await get_client().post(f"/{job_id}/cancel")
+    if response.status_code not in (404, 409):  # already gone or terminal = fine
+        response.raise_for_status()
