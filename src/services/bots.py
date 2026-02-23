@@ -146,3 +146,16 @@ class BotService:
         if build is None or build["version_id"] is None:
             return None
         return build
+
+    async def get_all_production_models(self) -> list[dict]:
+        rows = await self.repo.get_all_production_builds()
+        return [
+            {
+                "model_id": str(row["bot_id"]),
+                "version_id": str(row["version_id"]),
+                "model_type": row["model_type"],
+                "settings": row["settings"] or {},
+                "dataset_path": row["dataset_path"] or "",
+            }
+            for row in rows
+        ]

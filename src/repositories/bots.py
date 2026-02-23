@@ -66,6 +66,17 @@ class BotRepository:
             key_hint,
         )
 
+    async def get_bot_by_key_hash(self, key_hash: str) -> asyncpg.Record | None:
+        return await self.conn.fetchrow(
+            """
+            SELECT id, owner_id, name, model_type, api_key_hash, api_key_hint,
+                   created_at, updated_at
+            FROM bots.bots
+            WHERE api_key_hash = $1
+            """,
+            key_hash,
+        )
+
     async def get_bot_api_key_hash(self, bot_id: uuid.UUID) -> str | None:
         row = await self.conn.fetchrow(
             "SELECT api_key_hash FROM bots.bots WHERE id = $1",
@@ -143,6 +154,18 @@ class BotRepository:
                 test_version_id,
                 test_settings,
             )
+
+    async def get_all_production_builds(self) -> list[asyncpg.Record]:
+        return await self.conn.fetch(
+            """
+            SELECT b.id AS bot_id, b.model_type,
+                   bb.version_id, bb.settings, bb.dataset_path
+            FROM bots.bots b
+            JOIN bots.bot_builds bb ON bb.bot_id = b.id
+            WHERE bb.target = 'production'
+              AND bb.version_id IS NOT NULL
+            """
+        )
 
     async def update_build_on_success(
         self,

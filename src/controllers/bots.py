@@ -9,6 +9,7 @@ import openpyxl
 from collections import defaultdict
 from typing import Annotated, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse
 
 from src.auth import require_roles
@@ -377,51 +378,31 @@ async def rotate_api_key(
     return {"api_key": plaintext_key}
 
 
-# ── Инференс (unified: x-api-key для production, JWT для test) ───
+# ── Инференс по API ключу (production) ───────────────────────────
 
-@router.post("/{bot_id}/inference")
-async def inference(
-    bot_id: uuid.UUID,
+@router.post("/inference")
+async def inference_by_api_key(
     body: InferRequest,
     x_api_key: Annotated[str | None, Header()] = None,
-    authorization: Annotated[str | None, Header()] = None,
 ):
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="invalid_api_key")
+
+    key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
+
     async with get_pool().acquire() as conn:
         repo = BotRepository(conn)
-        bot = await repo.get_bot(bot_id)
+        bot = await repo.get_bot_by_key_hash(key_hash)
+        if bot is None or bot["api_key_hash"] is None:
+            raise HTTPException(status_code=401, detail="invalid_api_key")
 
-        if body.is_test:
-            # JWT auth — owner only
-            if not authorization or not authorization.startswith("Bearer "):
-                raise HTTPException(status_code=401, detail="unauthorized")
-            token_str = authorization[len("Bearer "):]
-            try:
-                payload = pyjwt.decode(token_str, settings.jwt_secret, algorithms=["HS256"])
-            except pyjwt.PyJWTError:
-                raise HTTPException(status_code=401, detail="unauthorized")
-            user_id = uuid.UUID(payload["user_id"])
-            if bot is None or bot["owner_id"] != user_id:
-                raise HTTPException(status_code=404, detail="bot_not_found")
+        bot_id = bot["id"]
+        user_id = bot["owner_id"]
 
-            build = await repo.get_build(bot_id, "test")
-            if build is None or build["version_id"] is None:
-                raise HTTPException(status_code=400, detail="test_model_not_ready")
-        else:
-            # API key auth
-            if bot is None:
-                raise HTTPException(status_code=401, detail="invalid_api_key")
-            if x_api_key is None:
-                raise HTTPException(status_code=401, detail="invalid_api_key")
-            stored_hash = bot["api_key_hash"]
-            provided_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
-            if stored_hash is None or stored_hash != provided_hash:
-                raise HTTPException(status_code=401, detail="invalid_api_key")
-
-            service = BotService(conn)
-            build = await service.get_production_build(bot_id)
-            if build is None:
-                raise HTTPException(status_code=400, detail="model_not_ready")
-            user_id = bot["owner_id"]
+        service = BotService(conn)
+        build = await service.get_production_build(bot_id)
+        if build is None:
+            raise HTTPException(status_code=400, detail="model_not_ready")
 
     try:
         async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
@@ -431,7 +412,7 @@ async def inference(
                     "model_id": str(bot_id),
                     "version_id": str(build["version_id"]),
                     "model_type": bot["model_type"],
-                    "is_test": body.is_test,
+                    "is_test": False,
                     "text": body.text,
                 },
                 headers=_system_auth_headers(),
@@ -440,7 +421,76 @@ async def inference(
     except httpx.HTTPError:
         raise HTTPException(status_code=502, detail="model_router_unavailable")
 
-    if response.status_code == 503 and body.is_test:
+    if response.status_code >= 500:
+        raise HTTPException(status_code=502, detail="model_router_unavailable")
+
+    response.raise_for_status()
+    result = response.json()
+
+    inference_id = uuid.uuid4()
+    try:
+        await billing_client.charge(
+            user_id=str(user_id),
+            operation_type="inference",
+            operation_id=str(inference_id),
+            amount=0.01,
+        )
+    except Exception:
+        pass
+
+    return InferResponse(
+        intent=result["intent"],
+        confidence=result["confidence"],
+        name=result.get("name"),
+        response=result.get("response"),
+    )
+
+
+# ── Инференс через JWT (playground/test) ─────────────────────────
+
+@router.post("/{bot_id}/inference")
+async def inference_test(
+    bot_id: uuid.UUID,
+    body: InferRequest,
+    authorization: Annotated[str | None, Header()] = None,
+):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    token_str = authorization[len("Bearer "):]
+    try:
+        payload = pyjwt.decode(token_str, settings.jwt_secret, algorithms=["HS256"])
+    except pyjwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    user_id = uuid.UUID(payload["user_id"])
+
+    async with get_pool().acquire() as conn:
+        repo = BotRepository(conn)
+        bot = await repo.get_bot(bot_id)
+        if bot is None or bot["owner_id"] != user_id:
+            raise HTTPException(status_code=404, detail="bot_not_found")
+
+        build = await repo.get_build(bot_id, "test")
+        if build is None or build["version_id"] is None:
+            raise HTTPException(status_code=400, detail="test_model_not_ready")
+
+    try:
+        async with httpx.AsyncClient(base_url=settings.model_router_url) as client:
+            response = await client.post(
+                "/infer",
+                json={
+                    "model_id": str(bot_id),
+                    "version_id": str(build["version_id"]),
+                    "model_type": bot["model_type"],
+                    "is_test": True,
+                    "text": body.text,
+                },
+                headers=_system_auth_headers(),
+                timeout=5.0,
+            )
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="model_router_unavailable")
+
+    if response.status_code == 503:
         detail = response.json().get("detail")
         if detail == "test_model_not_deployed":
             settings_val = build["settings"] or {}
@@ -469,7 +519,6 @@ async def inference(
                     content={"status": "loading", "job_id": result["job_id"]},
                 )
             except Exception:
-                # 409: deploy job already running
                 return JSONResponse(status_code=202, content={"status": "loading"})
 
     if response.status_code >= 500:
@@ -478,22 +527,22 @@ async def inference(
     response.raise_for_status()
     result = response.json()
 
-    # Списываем средства за production-инференс
-    if not body.is_test:
-        inference_id = uuid.uuid4()
-        try:
-            await billing_client.charge(
-                user_id=str(user_id),
-                operation_type="inference",
-                operation_id=str(inference_id),
-                amount=0.01,
-            )
-        except Exception:
-            pass  # не блокируем ответ при ошибке биллинга
-
     return InferResponse(
         intent=result["intent"],
         confidence=result["confidence"],
         name=result.get("name"),
         response=result.get("response"),
     )
+
+
+@router.get("/internal/production-models", include_in_schema=False)
+async def get_all_production_models(
+    credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
+):
+    """Internal endpoint for model_deployer: returns all bots with a trained production build."""
+    if credentials.credentials != settings.system_token:
+        raise HTTPException(status_code=403, detail="forbidden")
+
+    async with get_pool().acquire() as conn:
+        service = BotService(conn)
+        return await service.get_all_production_models()
