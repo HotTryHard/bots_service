@@ -37,6 +37,8 @@ class InferRequest(BaseModel):
 class InferResponse(BaseModel):
     intent: str
     confidence: float
+    name: str | None = None
+    response: str | None = None
 
 
 class DeployStartedResponse(BaseModel):

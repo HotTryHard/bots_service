@@ -4,6 +4,7 @@ class Settings(BaseSettings):
     bots_database_url: str
     rabbitmq_url: str
     job_service_url: str
+    billing_service_url: str
     model_router_url: str
     ycs_bucket: str
     ycs_key_id: str

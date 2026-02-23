@@ -1,9 +1,13 @@
+import asyncio
+import io
 import uuid
 import json
 import hashlib
 import httpx
 import jwt as pyjwt
-from typing import Annotated
+import openpyxl
+from collections import defaultdict
+from typing import Annotated, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header, Request
 from fastapi.responses import JSONResponse
 
@@ -12,7 +16,7 @@ from src.config import settings
 from src.database import get_pool
 from src.services.bots import BotService
 from src.repositories.bots import BotRepository
-from src import job_client
+from src import job_client, billing_client, storage
 from src.dtos.bots import (
     BotResponse, BotBuildResponse,
     TrainStartedResponse,
@@ -22,6 +26,98 @@ from src.dtos.bots import (
 from src.dtos.settings import parse_settings
 
 router = APIRouter()
+
+
+def _excel_to_dataset_json(file_bytes: bytes) -> bytes:
+    """
+    Конвертирует Excel-файл (2 листа) в универсальный JSON-формат датасета:
+      {"intents": [{"tag", "name", "patterns", "responses"}]}
+
+    Лист 1: колонки 'text', 'label' — паттерны.
+    Лист 2: колонки 'tag', 'name', 'response' — описания и ответы (одна строка = один response).
+    """
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+
+    # ── Лист 1: patterns ──────────────────────────────────────────
+    ws1 = wb.worksheets[0]
+    rows1 = iter(ws1.rows)
+    try:
+        header1 = [str(c.value).strip().lower() if c.value is not None else "" for c in next(rows1)]
+    except StopIteration:
+        raise ValueError("Лист 1 пустой")
+
+    def _col(header, name):
+        try:
+            return header.index(name)
+        except ValueError:
+            raise ValueError(f"Колонка '{name}' не найдена на листе 1")
+
+    text_idx = _col(header1, "text")
+    label_idx = _col(header1, "label")
+
+    patterns_by_tag: dict[str, list[str]] = defaultdict(list)
+    for row in rows1:
+        text_val = row[text_idx].value
+        label_val = row[label_idx].value
+        if text_val is None or label_val is None:
+            continue
+        text = str(text_val).strip().replace("\n", " ").replace("\r", " ")
+        tag = str(label_val).strip()
+        if text and tag:
+            patterns_by_tag[tag].append(text)
+
+    if not patterns_by_tag:
+        raise ValueError("Лист 1 не содержит валидных строк")
+
+    # ── Лист 2: names + responses ─────────────────────────────────
+    names_by_tag: dict[str, str] = {}
+    responses_by_tag: dict[str, list[str]] = defaultdict(list)
+
+    if len(wb.worksheets) >= 2:
+        ws2 = wb.worksheets[1]
+        rows2 = iter(ws2.rows)
+        try:
+            header2 = [str(c.value).strip().lower() if c.value is not None else "" for c in next(rows2)]
+        except StopIteration:
+            header2 = []
+
+        if header2:
+            def _col2(name):
+                try:
+                    return header2.index(name)
+                except ValueError:
+                    return None
+
+            tag2_idx = _col2("tag")
+            name2_idx = _col2("name")
+            resp2_idx = _col2("response")
+
+            if tag2_idx is not None:
+                for row in rows2:
+                    tag_val = row[tag2_idx].value if tag2_idx < len(row) else None
+                    if tag_val is None:
+                        continue
+                    tag = str(tag_val).strip()
+                    if not tag:
+                        continue
+                    if name2_idx is not None and name2_idx < len(row) and row[name2_idx].value:
+                        names_by_tag[tag] = str(row[name2_idx].value).strip()
+                    if resp2_idx is not None and resp2_idx < len(row) and row[resp2_idx].value:
+                        resp = str(row[resp2_idx].value).strip()
+                        if resp:
+                            responses_by_tag[tag].append(resp)
+
+    # ── Сборка JSON ───────────────────────────────────────────────
+    intents = []
+    for tag, patterns in patterns_by_tag.items():
+        intents.append({
+            "tag": tag,
+            "name": names_by_tag.get(tag, tag),
+            "patterns": patterns,
+            "responses": responses_by_tag.get(tag, []),
+        })
+
+    return json.dumps({"intents": intents}, ensure_ascii=False, indent=2).encode("utf-8")
 
 
 def _format_build(b) -> dict:
@@ -65,6 +161,11 @@ async def create_bot(
 ):
     owner_id = uuid.UUID(token["user_id"])
     test_bytes = await test_dataset.read()
+
+    try:
+        test_bytes = _excel_to_dataset_json(test_bytes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     raw_settings: dict | None = None
     if test_settings is not None:
@@ -120,16 +221,49 @@ async def get_bot(
     return _format_bot(bot, builds)
 
 
+@router.get("/{bot_id}/dataset-info")
+async def get_dataset_info(
+    bot_id: uuid.UUID,
+    token: Annotated[dict, Depends(require_roles("user"))],
+):
+    owner_id = uuid.UUID(token["user_id"])
+    async with get_pool().acquire() as conn:
+        repo = BotRepository(conn)
+        bot = await repo.get_bot(bot_id)
+        if bot is None or bot["owner_id"] != owner_id:
+            raise HTTPException(status_code=404, detail="bot_not_found")
+        build = await repo.get_build(bot_id, "test")
+
+    if build is None or not build["dataset_path"]:
+        return {"intent_count": 0, "pattern_count": 0}
+
+    try:
+        raw = await asyncio.to_thread(storage.download_dataset, build["dataset_path"])
+        data = json.loads(raw)
+        intents = data.get("intents", [])
+        pattern_count = sum(len(i.get("patterns", [])) for i in intents)
+        return {"intent_count": len(intents), "pattern_count": pattern_count}
+    except Exception:
+        return {"intent_count": 0, "pattern_count": 0}
+
+
 @router.put("/{bot_id}", response_model=TrainStartedResponse, status_code=202)
 async def update_bot(
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
-    test_dataset: UploadFile = File(...),
+    test_dataset: Optional[UploadFile] = File(None),
     test_settings: str = Form(default=None),
 ):
     owner_id = uuid.UUID(token["user_id"])
-    test_bytes = await test_dataset.read()
+
+    test_bytes: bytes | None = None
+    if test_dataset is not None:
+        raw_bytes = await test_dataset.read()
+        try:
+            test_bytes = _excel_to_dataset_json(raw_bytes)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     settings_dict = None
     if test_settings is not None:
@@ -157,6 +291,10 @@ async def update_bot(
             test_dataset=test_bytes,
             test_settings=settings_dict,
         )
+        if result is None:
+            raise HTTPException(status_code=404, detail="bot_not_found")
+        if "error" in result:
+            raise HTTPException(status_code=400, detail=result["error"])
 
     return TrainStartedResponse(job_id=result["job_id"])
 
@@ -339,4 +477,23 @@ async def inference(
 
     response.raise_for_status()
     result = response.json()
-    return InferResponse(intent=result["intent"], confidence=result["confidence"])
+
+    # Списываем средства за production-инференс
+    if not body.is_test:
+        inference_id = uuid.uuid4()
+        try:
+            await billing_client.charge(
+                user_id=str(user_id),
+                operation_type="inference",
+                operation_id=str(inference_id),
+                amount=0.01,
+            )
+        except Exception:
+            pass  # не блокируем ответ при ошибке биллинга
+
+    return InferResponse(
+        intent=result["intent"],
+        confidence=result["confidence"],
+        name=result.get("name"),
+        response=result.get("response"),
+    )

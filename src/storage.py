@@ -14,16 +14,23 @@ _s3 = boto3.client(
 
 def upload_dataset(file_bytes: bytes, path: str) -> str:
     """
-    Загружает датасет в YCS.
-    path — ключ объекта в бакете, например: datasets/{bot_id}/production.csv
+    Загружает датасет в YCS в универсальном JSON-формате.
+    path — ключ объекта в бакете.
     Возвращает путь (он же и есть dataset_path который хранится в bot_builds).
     """
     _s3.put_object(
         Bucket=settings.ycs_bucket,
         Key=path,
         Body=file_bytes,
+        ContentType="application/json",
     )
     return path
+
+
+def download_dataset(path: str) -> bytes:
+    """Скачивает датасет из YCS и возвращает байты."""
+    response = _s3.get_object(Bucket=settings.ycs_bucket, Key=path)
+    return response["Body"].read()
 
 
 def delete_object(path: str):

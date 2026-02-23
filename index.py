@@ -2,9 +2,11 @@ import asyncio
 import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from src.database import create_pool, close_pool
 from src.migrate import run_migrations
 from src.job_client import create_client, close_client
+from src import billing_client
 from src.rabbitmq import init_rabbitmq
 from src.redis import init_redis, close_redis
 from src.workers.consumer import start_consumer
@@ -16,6 +18,7 @@ async def lifespan(app: FastAPI):
     await create_pool()
     await run_migrations()
     await create_client()
+    await billing_client.create_client()
     await init_redis()
     await init_rabbitmq()
     consumer_task = asyncio.create_task(start_consumer())
@@ -23,10 +26,18 @@ async def lifespan(app: FastAPI):
     consumer_task.cancel()
     await close_redis()
     await close_client()
+    await billing_client.close_client()
     await close_pool()
 
 
 app = FastAPI(lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:9000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    allow_credentials=True,
+)
 app.include_router(router)
 
 

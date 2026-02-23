@@ -62,7 +62,7 @@ class BotService:
         self,
         bot_id: uuid.UUID,
         name: str,
-        test_dataset: bytes,
+        test_dataset: bytes | None,
         test_settings: dict | None,
     ) -> dict | None:
         bot = await self.repo.get_bot(bot_id)
@@ -75,9 +75,14 @@ class BotService:
         async with self.conn.transaction():
             await self.repo.update_bot(bot_id, name)
 
-        upload_id = uuid.uuid4()
-        dataset_path = f"datasets/{bot_id}/{upload_id}"
-        storage.upload_dataset(test_dataset, dataset_path)
+        if test_dataset is not None:
+            upload_id = uuid.uuid4()
+            dataset_path = f"datasets/{bot_id}/{upload_id}"
+            storage.upload_dataset(test_dataset, dataset_path)
+        else:
+            if not old_dataset_path:
+                return {"error": "dataset_required"}
+            dataset_path = old_dataset_path
 
         current_settings: dict = {}
         if build and build["settings"]:
