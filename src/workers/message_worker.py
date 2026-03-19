@@ -2,17 +2,16 @@ import asyncio
 import json
 import aio_pika
 from src.config import settings
-from src.database import get_pool
 from src.repositories.bots import BotRepository
 
 
-async def start_message_worker():
+async def start_message_worker(pool) -> None:
     connection = await aio_pika.connect_robust(settings.rabbitmq_url)
     channel = await connection.channel()
 
     while True:
         try:
-            async with get_pool().acquire() as conn:
+            async with pool.acquire() as conn:
                 repo = BotRepository(conn)
                 pending = await repo.get_pending_outbox()
 

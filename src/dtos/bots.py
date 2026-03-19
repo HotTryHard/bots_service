@@ -34,11 +34,17 @@ class InferRequest(BaseModel):
     is_test: bool = False
 
 
+class AnswerItem(BaseModel):
+    tag: str
+    name: str
+    response: str
+    weight: float
+    exact: bool
+    is_probable_option: bool
+
+
 class InferResponse(BaseModel):
-    intent: str
-    confidence: float
-    name: str | None = None
-    response: str | None = None
+    answers: list[AnswerItem]
 
 
 class DeployStartedResponse(BaseModel):

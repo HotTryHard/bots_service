@@ -12,12 +12,10 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, H
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse
 
-from src.auth import require_roles
+from chatbot_common.auth import require_roles
 from src.config import settings
-from src.database import get_pool
 from src.services.bots import BotService
 from src.repositories.bots import BotRepository
-from src import job_client, billing_client, storage
 from src.dtos.bots import (
     BotResponse, BotBuildResponse,
     TrainStartedResponse,
@@ -123,7 +121,6 @@ def _excel_to_dataset_json(file_bytes: bytes) -> bytes:
 
 def _format_build(b) -> dict:
     d = dict(b)
-    # settings may be returned as JSON string if codec not registered
     if isinstance(d.get("settings"), str):
         try:
             d["settings"] = json.loads(d["settings"])
@@ -154,6 +151,7 @@ def _system_auth_headers() -> dict:
 
 @router.post("/", response_model=TrainStartedResponse, status_code=202)
 async def create_bot(
+    request: Request,
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
     model_type: str = Form(...),
@@ -180,8 +178,8 @@ async def create_bot(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-    async with get_pool().acquire() as conn:
-        service = BotService(conn)
+    async with request.app.state.pool.acquire() as conn:
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         result = await service.create_bot(
             owner_id=owner_id,
             name=name,
@@ -194,10 +192,13 @@ async def create_bot(
 
 
 @router.get("/", response_model=list[BotResponse])
-async def get_bots(token: Annotated[dict, Depends(require_roles("user"))]):
+async def get_bots(
+    request: Request,
+    token: Annotated[dict, Depends(require_roles("user"))],
+):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
-        service = BotService(conn)
+    async with request.app.state.pool.acquire() as conn:
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         repo = BotRepository(conn)
         bots = await service.get_bots(owner_id)
         result = []
@@ -209,11 +210,12 @@ async def get_bots(token: Annotated[dict, Depends(require_roles("user"))]):
 
 @router.get("/{bot_id}", response_model=BotResponse)
 async def get_bot(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != owner_id:
@@ -224,11 +226,12 @@ async def get_bot(
 
 @router.get("/{bot_id}/dataset-info")
 async def get_dataset_info(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != owner_id:
@@ -239,7 +242,7 @@ async def get_dataset_info(
         return {"intent_count": 0, "pattern_count": 0}
 
     try:
-        raw = await asyncio.to_thread(storage.download_dataset, build["dataset_path"])
+        raw = await asyncio.to_thread(request.app.state.storage.downloadDataset, build["dataset_path"])
         data = json.loads(raw)
         intents = data.get("intents", [])
         pattern_count = sum(len(i.get("patterns", [])) for i in intents)
@@ -250,6 +253,7 @@ async def get_dataset_info(
 
 @router.put("/{bot_id}", response_model=TrainStartedResponse, status_code=202)
 async def update_bot(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
     name: str = Form(...),
@@ -273,7 +277,7 @@ async def update_bot(
         except json.JSONDecodeError:
             raise HTTPException(status_code=400, detail="test_settings must be valid JSON")
 
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         existing = await repo.get_bot(bot_id)
         if existing is None or existing["owner_id"] != owner_id:
@@ -285,7 +289,7 @@ async def update_bot(
             except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
 
-        service = BotService(conn)
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         result = await service.update_bot(
             bot_id=bot_id,
             name=name,
@@ -302,11 +306,12 @@ async def update_bot(
 
 @router.post("/{bot_id}/deploy-to-production", response_model=TrainStartedResponse, status_code=202)
 async def deploy_to_production(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != owner_id:
@@ -320,7 +325,7 @@ async def deploy_to_production(
             settings_val = json.loads(settings_val)
 
         try:
-            result = await job_client.create_job(
+            result = await request.app.state.job_client.createJob(
                 entity_id=str(bot_id),
                 job_type="deploy",
                 user_id=str(owner_id),
@@ -344,17 +349,18 @@ async def deploy_to_production(
 
 @router.delete("/{bot_id}", status_code=204)
 async def delete_bot(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
-        service = BotService(conn)
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         await service.delete_bot(bot_id)
 
 
@@ -362,17 +368,18 @@ async def delete_bot(
 
 @router.post("/{bot_id}/rotate-api-key")
 async def rotate_api_key(
+    request: Request,
     bot_id: uuid.UUID,
     token: Annotated[dict, Depends(require_roles("user"))],
 ):
     owner_id = uuid.UUID(token["user_id"])
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != owner_id:
             raise HTTPException(status_code=404, detail="bot_not_found")
 
-        service = BotService(conn)
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         plaintext_key = await service.rotate_api_key(bot_id)
 
     return {"api_key": plaintext_key}
@@ -382,6 +389,7 @@ async def rotate_api_key(
 
 @router.post("/inference")
 async def inference_by_api_key(
+    request: Request,
     body: InferRequest,
     x_api_key: Annotated[str | None, Header()] = None,
 ):
@@ -390,7 +398,7 @@ async def inference_by_api_key(
 
     key_hash = hashlib.sha256(x_api_key.encode()).hexdigest()
 
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot_by_key_hash(key_hash)
         if bot is None or bot["api_key_hash"] is None:
@@ -399,7 +407,7 @@ async def inference_by_api_key(
         bot_id = bot["id"]
         user_id = bot["owner_id"]
 
-        service = BotService(conn)
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         build = await service.get_production_build(bot_id)
         if build is None:
             raise HTTPException(status_code=400, detail="model_not_ready")
@@ -429,27 +437,26 @@ async def inference_by_api_key(
 
     inference_id = uuid.uuid4()
     try:
-        await billing_client.charge(
-            user_id=str(user_id),
-            operation_type="inference",
-            operation_id=str(inference_id),
-            amount=0.01,
+        await request.app.state.billing_http.post(
+            "/charge",
+            json={
+                "user_id": str(user_id),
+                "operation_type": "inference",
+                "operation_id": str(inference_id),
+                "amount": 0.01,
+            },
         )
     except Exception:
         pass
 
-    return InferResponse(
-        intent=result["intent"],
-        confidence=result["confidence"],
-        name=result.get("name"),
-        response=result.get("response"),
-    )
+    return InferResponse(answers=result["answers"])
 
 
 # ── Инференс через JWT (playground/test) ─────────────────────────
 
 @router.post("/{bot_id}/inference")
 async def inference_test(
+    request: Request,
     bot_id: uuid.UUID,
     body: InferRequest,
     authorization: Annotated[str | None, Header()] = None,
@@ -463,7 +470,7 @@ async def inference_test(
         raise HTTPException(status_code=401, detail="unauthorized")
     user_id = uuid.UUID(payload["user_id"])
 
-    async with get_pool().acquire() as conn:
+    async with request.app.state.pool.acquire() as conn:
         repo = BotRepository(conn)
         bot = await repo.get_bot(bot_id)
         if bot is None or bot["owner_id"] != user_id:
@@ -498,7 +505,7 @@ async def inference_test(
                 settings_val = json.loads(settings_val)
             owner_id_str = str(user_id)
             try:
-                result = await job_client.create_job(
+                result = await request.app.state.job_client.createJob(
                     entity_id=str(bot_id),
                     job_type="deploy",
                     user_id=owner_id_str,
@@ -527,22 +534,18 @@ async def inference_test(
     response.raise_for_status()
     result = response.json()
 
-    return InferResponse(
-        intent=result["intent"],
-        confidence=result["confidence"],
-        name=result.get("name"),
-        response=result.get("response"),
-    )
+    return InferResponse(answers=result["answers"])
 
 
 @router.get("/internal/production-models", include_in_schema=False)
 async def get_all_production_models(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer()),
 ):
     """Internal endpoint for model_deployer: returns all bots with a trained production build."""
     if credentials.credentials != settings.system_token:
         raise HTTPException(status_code=403, detail="forbidden")
 
-    async with get_pool().acquire() as conn:
-        service = BotService(conn)
+    async with request.app.state.pool.acquire() as conn:
+        service = BotService(conn, request.app.state.job_client, request.app.state.storage)
         return await service.get_all_production_models()

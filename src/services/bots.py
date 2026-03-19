@@ -6,7 +6,8 @@ import hashlib
 from decimal import Decimal
 import asyncpg
 from src.repositories.bots import BotRepository
-from src import storage, job_client
+from chatbot_common.job_client import JobClient
+from chatbot_common.storage import YandexModelStorage
 
 logger = logging.getLogger(__name__)
 
@@ -15,9 +16,11 @@ TRAIN_COST = Decimal("10.0")
 
 class BotService:
 
-    def __init__(self, conn: asyncpg.Connection):
+    def __init__(self, conn: asyncpg.Connection, job_client: JobClient, storage: YandexModelStorage):
         self.conn = conn
         self.repo = BotRepository(conn)
+        self.job_client = job_client
+        self.storage = storage
 
     # ── CRUD ботов ────────────────────────────────────────────────
 
@@ -33,9 +36,9 @@ class BotService:
         upload_id = uuid.uuid4()
         dataset_path = f"datasets/{bot_id}/{upload_id}"
 
-        storage.upload_dataset(test_dataset, dataset_path)
+        await asyncio.to_thread(self.storage.uploadDataset, test_dataset, dataset_path)
 
-        result = await job_client.create_job(
+        result = await self.job_client.createJob(
             entity_id=str(bot_id),
             job_type="train",
             user_id=str(owner_id),
@@ -82,7 +85,7 @@ class BotService:
         if test_dataset is not None:
             upload_id = uuid.uuid4()
             dataset_path = f"datasets/{bot_id}/{upload_id}"
-            storage.upload_dataset(test_dataset, dataset_path)
+            await asyncio.to_thread(self.storage.uploadDataset, test_dataset, dataset_path)
         else:
             if not old_dataset_path:
                 return {"error": "dataset_required"}
@@ -101,7 +104,7 @@ class BotService:
 
         effective_settings = test_settings if test_settings is not None else current_settings
 
-        result = await job_client.create_job(
+        result = await self.job_client.createJob(
             entity_id=str(bot_id),
             job_type="train",
             user_id=str(bot["owner_id"]),
@@ -128,28 +131,24 @@ class BotService:
 
         builds = await self.repo.get_builds(bot_id)
 
-        # Отменяем все активные джобы бота
         try:
-            active_jobs = await job_client.get_active_jobs(str(bot_id))
+            active_jobs = await self.job_client.getActiveJobs(str(bot_id))
             for job in active_jobs:
                 try:
-                    await job_client.cancel_job(str(job["job_id"]))
+                    await self.job_client.cancelJob(str(job["job_id"]))
                 except Exception as e:
                     logger.warning("delete_bot: failed to cancel job %s: %s", job["job_id"], e)
         except Exception as e:
             logger.warning("delete_bot: failed to fetch active jobs for bot %s: %s", bot_id, e)
 
-        # YCS cleanup: datasets + model files (best-effort)
         for build in builds:
             if build["dataset_path"]:
-                await asyncio.to_thread(storage.delete_object, build["dataset_path"])
+                await asyncio.to_thread(self.storage._deleteObject, build["dataset_path"])
             if build["version_id"]:
                 await asyncio.to_thread(
-                    storage.delete_object, f"model_{build['version_id']}.bin"
+                    self.storage._deleteObject, f"model_{build['version_id']}.bin"
                 )
 
-        # Всегда создаём outbox-запись: MessageWorker публикует с задержкой,
-        # к тому моменту модель может успеть обучиться (version_id станет не None).
         all_builds = [
             {
                 "is_test": build["target"] == "test",
@@ -169,7 +168,7 @@ class BotService:
     # ── API key ────────────────────────────────────────────────────
 
     async def rotate_api_key(self, bot_id: uuid.UUID) -> str:
-        key = uuid.uuid4().hex           # 32-char hex string
+        key = uuid.uuid4().hex
         key_hash = hashlib.sha256(key.encode()).hexdigest()
         key_hint = key[:8]
         await self.repo.update_api_key(bot_id, key_hash, key_hint)

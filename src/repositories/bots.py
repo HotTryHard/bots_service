@@ -8,8 +8,6 @@ class BotRepository:
     def __init__(self, conn: asyncpg.Connection):
         self.conn = conn
 
-    # ── Bots ──────────────────────────────────────────────────────
-
     async def get_bot(self, bot_id: uuid.UUID) -> asyncpg.Record | None:
         return await self.conn.fetchrow(
             """
