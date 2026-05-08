@@ -1,4 +1,4 @@
-chatbot-common==0.1.0
+chatbot-common==1.0.8
 fastapi==0.103.2
 uvicorn==0.29.0
 asyncpg==0.29.0
