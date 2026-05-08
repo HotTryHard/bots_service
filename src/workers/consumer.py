@@ -52,7 +52,7 @@ async def start_consumer(pool, redis, job_client: JobClient, channel: aio_pika.C
 
                 if flow in ("create", "update"):
                     bot_id = uuid.UUID(jd["bot_id"])
-                    version_id = uuid.UUID(job_id_str)
+                    version_id = int(jd["version_id"])
                     owner_id_str = jd.get("owner_id") or str(bot_id)
 
                     async with pool.acquire() as conn:
@@ -88,7 +88,7 @@ async def start_consumer(pool, redis, job_client: JobClient, channel: aio_pika.C
                                     "model_id": str(bot_id),
                                     "model_type": jd["model_type"],
                                     "is_test": True,
-                                    "version_id": job_id_str,
+                                    "version_id": version_id,
                                     "dataset_path": jd["dataset_path"],
                                     "settings": jd["settings"] or {},
                                     "owner_id": owner_id_str,
@@ -105,7 +105,7 @@ async def start_consumer(pool, redis, job_client: JobClient, channel: aio_pika.C
                 elif flow == "deploy":
                     if reason == "success" and not jd.get("is_test", True):
                         bot_id = uuid.UUID(jd["model_id"])
-                        version_id = uuid.UUID(jd["version_id"])
+                        version_id = int(jd["version_id"])
                         async with pool.acquire() as conn:
                             repo = BotRepository(conn)
                             await repo.update_build_on_success(

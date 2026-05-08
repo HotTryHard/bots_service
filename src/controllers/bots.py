@@ -1,12 +1,8 @@
-import asyncio
-import io
 import uuid
 import json
 import hashlib
 import httpx
 import jwt as pyjwt
-import openpyxl
-from collections import defaultdict
 from typing import Annotated, Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Depends, Header, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -26,97 +22,9 @@ from src.dtos.settings import parse_settings
 
 router = APIRouter()
 
-
-def _excel_to_dataset_json(file_bytes: bytes) -> bytes:
-    """
-    Конвертирует Excel-файл (2 листа) в универсальный JSON-формат датасета:
-      {"intents": [{"tag", "name", "patterns", "responses"}]}
-
-    Лист 1: колонки 'text', 'label' — паттерны.
-    Лист 2: колонки 'tag', 'name', 'response' — описания и ответы (одна строка = один response).
-    """
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-
-    # ── Лист 1: patterns ──────────────────────────────────────────
-    ws1 = wb.worksheets[0]
-    rows1 = iter(ws1.rows)
-    try:
-        header1 = [str(c.value).strip().lower() if c.value is not None else "" for c in next(rows1)]
-    except StopIteration:
-        raise ValueError("Лист 1 пустой")
-
-    def _col(header, name):
-        try:
-            return header.index(name)
-        except ValueError:
-            raise ValueError(f"Колонка '{name}' не найдена на листе 1")
-
-    text_idx = _col(header1, "text")
-    label_idx = _col(header1, "label")
-
-    patterns_by_tag: dict[str, list[str]] = defaultdict(list)
-    for row in rows1:
-        text_val = row[text_idx].value
-        label_val = row[label_idx].value
-        if text_val is None or label_val is None:
-            continue
-        text = str(text_val).strip().replace("\n", " ").replace("\r", " ")
-        tag = str(label_val).strip()
-        if text and tag:
-            patterns_by_tag[tag].append(text)
-
-    if not patterns_by_tag:
-        raise ValueError("Лист 1 не содержит валидных строк")
-
-    # ── Лист 2: names + responses ─────────────────────────────────
-    names_by_tag: dict[str, str] = {}
-    responses_by_tag: dict[str, list[str]] = defaultdict(list)
-
-    if len(wb.worksheets) >= 2:
-        ws2 = wb.worksheets[1]
-        rows2 = iter(ws2.rows)
-        try:
-            header2 = [str(c.value).strip().lower() if c.value is not None else "" for c in next(rows2)]
-        except StopIteration:
-            header2 = []
-
-        if header2:
-            def _col2(name):
-                try:
-                    return header2.index(name)
-                except ValueError:
-                    return None
-
-            tag2_idx = _col2("tag")
-            name2_idx = _col2("name")
-            resp2_idx = _col2("response")
-
-            if tag2_idx is not None:
-                for row in rows2:
-                    tag_val = row[tag2_idx].value if tag2_idx < len(row) else None
-                    if tag_val is None:
-                        continue
-                    tag = str(tag_val).strip()
-                    if not tag:
-                        continue
-                    if name2_idx is not None and name2_idx < len(row) and row[name2_idx].value:
-                        names_by_tag[tag] = str(row[name2_idx].value).strip()
-                    if resp2_idx is not None and resp2_idx < len(row) and row[resp2_idx].value:
-                        resp = str(row[resp2_idx].value).strip()
-                        if resp:
-                            responses_by_tag[tag].append(resp)
-
-    # ── Сборка JSON ───────────────────────────────────────────────
-    intents = []
-    for tag, patterns in patterns_by_tag.items():
-        intents.append({
-            "tag": tag,
-            "name": names_by_tag.get(tag, tag),
-            "patterns": patterns,
-            "responses": responses_by_tag.get(tag, []),
-        })
-
-    return json.dumps({"intents": intents}, ensure_ascii=False, indent=2).encode("utf-8")
+_MODEL_TYPE_TO_BOT_TYPE: dict[str, int] = {
+    "fasttext": 3,
+}
 
 
 def _format_build(b) -> dict:
@@ -242,7 +150,7 @@ async def get_dataset_info(
         return {"intent_count": 0, "pattern_count": 0}
 
     try:
-        raw = await asyncio.to_thread(request.app.state.storage.downloadDataset, build["dataset_path"])
+        raw = await request.app.state.storage.readFile(build["dataset_path"])
         data = json.loads(raw)
         intents = data.get("intents", [])
         pattern_count = sum(len(i.get("patterns", [])) for i in intents)
@@ -335,7 +243,7 @@ async def deploy_to_production(
                     "model_id": str(bot_id),
                     "model_type": bot["model_type"],
                     "is_test": False,
-                    "version_id": str(build["version_id"]),
+                    "version_id": build["version_id"],
                     "dataset_path": build["dataset_path"],
                     "settings": settings_val,
                     "owner_id": str(owner_id),
@@ -417,9 +325,9 @@ async def inference_by_api_key(
             response = await client.post(
                 "/infer",
                 json={
-                    "model_id": str(bot_id),
-                    "version_id": str(build["version_id"]),
-                    "model_type": bot["model_type"],
+                    "bot_id": str(bot_id),
+                    "type_b": _MODEL_TYPE_TO_BOT_TYPE[bot["model_type"]],
+                    "version_id": build["version_id"],
                     "is_test": False,
                     "text": body.text,
                 },
@@ -433,7 +341,16 @@ async def inference_by_api_key(
         raise HTTPException(status_code=502, detail="model_router_unavailable")
 
     response.raise_for_status()
-    result = response.json()
+    api_resp = response.json()
+    answers_raw = api_resp.get("data", {}).get("list", [])
+    answers = [
+        AnswerItem(
+            tag=a["tag"], name=a["name"], response=a["response"],
+            weight=a["weight"], exact=a["exact"],
+            is_probable_option=a.get("is_probable_option", False),
+        )
+        for a in answers_raw
+    ]
 
     inference_id = uuid.uuid4()
     try:
@@ -449,7 +366,7 @@ async def inference_by_api_key(
     except Exception:
         pass
 
-    return InferResponse(answers=result["answers"])
+    return InferResponse(answers=answers)
 
 
 # ── Инференс через JWT (playground/test) ─────────────────────────
@@ -485,9 +402,9 @@ async def inference_test(
             response = await client.post(
                 "/infer",
                 json={
-                    "model_id": str(bot_id),
-                    "version_id": str(build["version_id"]),
-                    "model_type": bot["model_type"],
+                    "bot_id": str(bot_id),
+                    "type_b": _MODEL_TYPE_TO_BOT_TYPE[bot["model_type"]],
+                    "version_id": build["version_id"],
                     "is_test": True,
                     "text": body.text,
                 },
@@ -515,7 +432,7 @@ async def inference_test(
                         "model_id": str(bot_id),
                         "model_type": bot["model_type"],
                         "is_test": True,
-                        "version_id": str(build["version_id"]),
+                        "version_id": build["version_id"],
                         "dataset_path": build["dataset_path"],
                         "settings": settings_val,
                         "owner_id": owner_id_str,
@@ -532,9 +449,17 @@ async def inference_test(
         raise HTTPException(status_code=502, detail="model_router_unavailable")
 
     response.raise_for_status()
-    result = response.json()
-
-    return InferResponse(answers=result["answers"])
+    api_resp = response.json()
+    answers_raw = api_resp.get("data", {}).get("list", [])
+    answers = [
+        AnswerItem(
+            tag=a["tag"], name=a["name"], response=a["response"],
+            weight=a["weight"], exact=a["exact"],
+            is_probable_option=a.get("is_probable_option", False),
+        )
+        for a in answers_raw
+    ]
+    return InferResponse(answers=answers)
 
 
 @router.get("/internal/production-models", include_in_schema=False)

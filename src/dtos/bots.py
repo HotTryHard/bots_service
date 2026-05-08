@@ -7,7 +7,7 @@ class BotBuildResponse(BaseModel):
     id: uuid.UUID
     target: str           # production | test
     dataset_path: str | None
-    version_id: uuid.UUID | None
+    version_id: int | None
     settings: dict | None
     updated_at: datetime
 

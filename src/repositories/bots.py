@@ -115,6 +115,14 @@ class BotRepository:
             bot_id,
         )
 
+    async def next_version(self, bot_id: uuid.UUID) -> int:
+        row = await self.conn.fetchrow(
+            "UPDATE bots.bots SET version_counter = version_counter + 1 "
+            "WHERE id = $1 RETURNING version_counter",
+            bot_id,
+        )
+        return row["version_counter"]
+
     async def insert_bot_with_builds(
         self,
         bot_id: uuid.UUID,
@@ -123,13 +131,13 @@ class BotRepository:
         model_type: str,
         test_dataset_path: str,
         test_settings: dict,
-        test_version_id: uuid.UUID,
+        test_version_id: int,
     ) -> None:
         async with self.conn.transaction():
             await self.conn.execute(
                 """
-                INSERT INTO bots.bots (id, owner_id, name, model_type)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO bots.bots (id, owner_id, name, model_type, version_counter)
+                VALUES ($1, $2, $3, $4, 1)
                 """,
                 bot_id,
                 owner_id,
@@ -172,7 +180,7 @@ class BotRepository:
         target: str,
         dataset_path: str,
         settings: dict,
-        version_id: uuid.UUID,
+        version_id: int,
     ) -> None:
         await self.conn.execute(
             """

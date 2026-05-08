@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import uuid
 import json
@@ -7,7 +6,7 @@ from decimal import Decimal
 import asyncpg
 from src.repositories.bots import BotRepository
 from chatbot_common.job_client import JobClient
-from chatbot_common.storage import YandexModelStorage
+from chatbot_common.storage import FilesStorage
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +15,7 @@ TRAIN_COST = Decimal("10.0")
 
 class BotService:
 
-    def __init__(self, conn: asyncpg.Connection, job_client: JobClient, storage: YandexModelStorage):
+    def __init__(self, conn: asyncpg.Connection, job_client: JobClient, storage: FilesStorage):
         self.conn = conn
         self.repo = BotRepository(conn)
         self.job_client = job_client
@@ -36,7 +35,11 @@ class BotService:
         upload_id = uuid.uuid4()
         dataset_path = f"datasets/{bot_id}/{upload_id}"
 
-        await asyncio.to_thread(self.storage.uploadDataset, test_dataset, dataset_path)
+        await self.storage.saveFile(dataset_path, test_dataset)
+
+        # Для нового бота version_id = 1 (первая версия нового bot_id).
+        # Коллизий нет: каждый create генерирует новый bot_id.
+        version_id = 1
 
         result = await self.job_client.createJob(
             entity_id=str(bot_id),
@@ -52,6 +55,7 @@ class BotService:
                 "target": "test",
                 "dataset_path": dataset_path,
                 "settings": settings,
+                "version_id": version_id,
                 "old_dataset_path": None,
             },
             is_chain=True,
@@ -85,7 +89,7 @@ class BotService:
         if test_dataset is not None:
             upload_id = uuid.uuid4()
             dataset_path = f"datasets/{bot_id}/{upload_id}"
-            await asyncio.to_thread(self.storage.uploadDataset, test_dataset, dataset_path)
+            await self.storage.saveFile(dataset_path, test_dataset)
         else:
             if not old_dataset_path:
                 return {"error": "dataset_required"}
@@ -104,6 +108,10 @@ class BotService:
 
         effective_settings = test_settings if test_settings is not None else current_settings
 
+        # Атомарный инкремент: гарантирует уникальность даже при гонке запросов.
+        # Job_service дополнительно блокирует параллельные джобы на один bot_id.
+        version_id = await self.repo.next_version(bot_id)
+
         result = await self.job_client.createJob(
             entity_id=str(bot_id),
             job_type="train",
@@ -117,6 +125,7 @@ class BotService:
                 "target": "test",
                 "dataset_path": dataset_path,
                 "settings": effective_settings,
+                "version_id": version_id,
                 "old_dataset_path": old_dataset_path,
             },
             is_chain=True,
@@ -141,18 +150,22 @@ class BotService:
         except Exception as e:
             logger.warning("delete_bot: failed to fetch active jobs for bot %s: %s", bot_id, e)
 
-        for build in builds:
-            if build["dataset_path"]:
-                await asyncio.to_thread(self.storage._deleteObject, build["dataset_path"])
-            if build["version_id"]:
-                await asyncio.to_thread(
-                    self.storage._deleteObject, f"model_{build['version_id']}.bin"
-                )
+        async with self.storage._client() as s3:
+            for build in builds:
+                if build["dataset_path"]:
+                    await s3.delete_object(
+                        Bucket=self.storage.ycs_bucket, Key=build["dataset_path"]
+                    )
+                if build["version_id"]:
+                    await s3.delete_object(
+                        Bucket=self.storage.ycs_bucket,
+                        Key=f"model_{build['version_id']}.bin",
+                    )
 
         all_builds = [
             {
                 "is_test": build["target"] == "test",
-                "version_id": str(build["version_id"]) if build["version_id"] else None,
+                "version_id": build["version_id"],
             }
             for build in builds
         ]
@@ -189,7 +202,7 @@ class BotService:
         return [
             {
                 "model_id": str(row["bot_id"]),
-                "version_id": str(row["version_id"]),
+                "version_id": row["version_id"],
                 "model_type": row["model_type"],
                 "settings": row["settings"] or {},
                 "dataset_path": row["dataset_path"] or "",
