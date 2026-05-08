@@ -9,7 +9,6 @@ class Settings(BaseSettings):
     ycs_bucket: str
     ycs_key_id: str
     ycs_key_secret: str
-    ycs_endpoint: str = "https://storage.yandexcloud.net"
     redis_url: str
     jwt_secret: str
     system_token: str

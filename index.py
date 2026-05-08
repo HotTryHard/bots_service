@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from chatbot_common.database import create_pool, run_migrations
 from chatbot_common.redis import create_redis
 from chatbot_common.job_client import JobClient
-from chatbot_common.storage import YandexModelStorage
+from chatbot_common.storage import FilesStorage
 from src.config import settings
 from src.workers.consumer import start_consumer
 from src.workers.message_worker import start_message_worker
@@ -31,11 +31,10 @@ async def lifespan(app: FastAPI):
         headers={"Authorization": f"Bearer {settings.system_token}"},
         timeout=10.0,
     )
-    storage = YandexModelStorage(
-        endpoint=settings.ycs_endpoint,
-        key_id=settings.ycs_key_id,
-        key_secret=settings.ycs_key_secret,
-        bucket=settings.ycs_bucket,
+    storage = FilesStorage(
+        ycs_key_id=settings.ycs_key_id,
+        ycs_key_secret=settings.ycs_key_secret,
+        ycs_bucket=settings.ycs_bucket,
     )
 
     connection = await aio_pika.connect_robust(settings.rabbitmq_url)

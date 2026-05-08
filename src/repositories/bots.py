@@ -159,7 +159,7 @@ class BotRepository:
                 bot_id,
                 test_dataset_path,
                 test_version_id,
-                test_settings,
+                json.dumps(test_settings),
             )
 
     async def get_all_production_builds(self) -> list[asyncpg.Record]:
@@ -192,7 +192,7 @@ class BotRepository:
             target,
             dataset_path,
             version_id,
-            settings,
+            json.dumps(settings),
         )
 
     # ── Outbox ────────────────────────────────────────────────────

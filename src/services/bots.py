@@ -32,8 +32,7 @@ class BotService:
         settings: dict,
     ) -> dict:
         bot_id = uuid.uuid4()
-        upload_id = uuid.uuid4()
-        dataset_path = f"datasets/{bot_id}/{upload_id}"
+        dataset_path = f"json_datasets/fasttext_bot_{bot_id}_v1.json"
 
         await self.storage.saveFile(dataset_path, test_dataset)
 
@@ -80,6 +79,10 @@ class BotService:
         if bot is None:
             return None
 
+        # Атомарный инкремент: гарантирует уникальность даже при гонке запросов.
+        # Job_service дополнительно блокирует параллельные джобы на один bot_id.
+        version_id = await self.repo.next_version(bot_id)
+
         build = await self.repo.get_build(bot_id, "test")
         old_dataset_path = build["dataset_path"] if build else None
 
@@ -87,8 +90,7 @@ class BotService:
             await self.repo.update_bot(bot_id, name)
 
         if test_dataset is not None:
-            upload_id = uuid.uuid4()
-            dataset_path = f"datasets/{bot_id}/{upload_id}"
+            dataset_path =f"json_datasets/fasttext_bot_{bot_id}_v{version_id}.json"
             await self.storage.saveFile(dataset_path, test_dataset)
         else:
             if not old_dataset_path:
@@ -108,9 +110,7 @@ class BotService:
 
         effective_settings = test_settings if test_settings is not None else current_settings
 
-        # Атомарный инкремент: гарантирует уникальность даже при гонке запросов.
-        # Job_service дополнительно блокирует параллельные джобы на один bot_id.
-        version_id = await self.repo.next_version(bot_id)
+
 
         result = await self.job_client.createJob(
             entity_id=str(bot_id),
