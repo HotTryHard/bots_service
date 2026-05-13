@@ -12,4 +12,4 @@ RUN pip install --no-cache-dir \
 
 COPY . .
 
-CMD ["uvicorn", "index:app", "--host", "0.0.0.0", "--port", "8002"]
+CMD ["uvicorn", "index:app", "--host", "0.0.0.0", "--port", "8002", "--root-path", "/api/bots"]
