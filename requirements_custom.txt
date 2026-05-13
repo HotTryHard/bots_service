@@ -1,3 +1,6 @@
-﻿--index-url https://__token__:glpat-AkxuatCpcKkib0HW1H-oRWM6MQpvOjEKdTptYzNhdg8.01.170vtxclx@gitlab.com/api/v4/projects/80098556/packages/pypi/simple
+# Локальная установка приватных пакетов из GitLab Package Registry.
+# Токен не хранится в репозитории — передавайте его через переменную окружения:
+#   GITLAB_TOKEN=<ваш PAT с read_api> pip install -r requirements_custom.txt
+--index-url https://__token__:${GITLAB_TOKEN}@gitlab.com/api/v4/projects/82986317/packages/pypi/simple
 --extra-index-url https://pypi.org/simple
-chatbot-common==0.9.4
+chatbot-common==1.0.8
