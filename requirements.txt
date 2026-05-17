@@ -1,5 +1,5 @@
 chatbot-common==1.0.8
-fastapi==0.103.2
+fastapi==0.111.0
 uvicorn==0.29.0
 asyncpg==0.29.0
 aio-pika==9.4.1
@@ -10,3 +10,4 @@ PyJWT==2.8.0
 redis==7.3.0
 openpyxl==3.1.2           # чтение Excel-датасетов
 python-multipart
+starlette==0.37.2
