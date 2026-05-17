@@ -66,12 +66,14 @@ app.add_middleware(
     allow_headers=["*"],
     allow_credentials=True,
 )
-app.include_router(router)
-
-
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+# router подключаем ПОСЛЕ /health: в нём есть @router.get("/{bot_id}"), который
+# иначе перехватывает /health (bot_id="health") — FastAPI матчит в порядке регистрации.
+app.include_router(router)
 
 
 if __name__ == "__main__":
