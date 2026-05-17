@@ -1,6 +1,7 @@
 import io
 import uuid
 import json
+import logging
 import hashlib
 from collections import defaultdict
 
@@ -26,6 +27,9 @@ from src.dtos.bots import (
 from src.dtos.settings import parse_settings
 
 router = APIRouter()
+
+logger = logging.getLogger("bots.billing")
+logger.setLevel(logging.INFO)
 
 
 def _excel_to_dataset_json(file_bytes: bytes) -> bytes:
@@ -451,18 +455,41 @@ async def inference_by_api_key(
     ]
 
     inference_id = uuid.uuid4()
+    charge_payload = {
+        "user_id": str(user_id),
+        "operation_type": "inference",
+        "operation_id": str(inference_id),
+        "amount": 0.01,
+    }
+    billing_client: httpx.AsyncClient = request.app.state.billing_http
+    charge_url = f"{billing_client.base_url}/charge"
+    logger.info(
+        "charge -> POST %s payload=%s auth_header=%s",
+        charge_url,
+        json.dumps(charge_payload),
+        "set" if billing_client.headers.get("authorization") else "MISSING",
+    )
     try:
-        await request.app.state.billing_http.post(
-            "/charge",
-            json={
-                "user_id": str(user_id),
-                "operation_type": "inference",
-                "operation_id": str(inference_id),
-                "amount": 0.01,
-            },
+        resp = await billing_client.post("/charge", json=charge_payload)
+        logger.info(
+            "charge <- status=%s body=%r headers=%s",
+            resp.status_code,
+            resp.text,
+            dict(resp.headers),
         )
+        if resp.status_code >= 400:
+            logger.error(
+                "charge FAILED status=%s body=%r payload=%s",
+                resp.status_code,
+                resp.text,
+                json.dumps(charge_payload),
+            )
     except Exception:
-        pass
+        logger.exception(
+            "charge EXCEPTION url=%s payload=%s",
+            charge_url,
+            json.dumps(charge_payload),
+        )
 
     return InferResponse(answers=answers)
 
